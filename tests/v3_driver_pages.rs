@@ -41,7 +41,7 @@ fn settled_output(path: &Path) -> Vec<u8> {
 fn pages_printed(font_subset: Option<D2D1_PRINT_FONT_SUBSET_MODE>) -> usize {
     let device =
         FilePrinterDevice::<GenericTextOnly>::new().expect("install a Generic / Text Only printer");
-    assert_eq!(device.device().is_xps_driver().unwrap(), false);
+    assert!(!device.device().is_xps_driver().unwrap());
     let mut printer = WinPdfPrinter::new(device.device().clone());
     if let Some(mode) = font_subset {
         printer.override_font_subset(mode);
