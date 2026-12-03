@@ -1,0 +1,76 @@
+name: Independently decode the Brother PCL XL job and read both pages
+on:
+  push:
+    branches: [verify/brother-pcl-output-4859]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  decode:
+    runs-on: windows-2025
+    timeout-minutes: 12
+    steps:
+      - name: Fetch the signed-driver capture and verify its payload
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download 47036469320 --repo "$env:GITHUB_REPOSITORY" --name brother-ticket-evidence --dir evidence
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $hash = (Get-FileHash evidence/candidate.prn -Algorithm SHA256).Hash
+          if ($hash -ne '875D3B76C6E18CF3674F03187E9EABFCB848FD080BA7AFD574D97A7D582EF8C4') { throw 'Unexpected PCL job' }
+          $bytes = [IO.File]::ReadAllBytes((Resolve-Path evidence/candidate.prn))
+          $pjl = [Text.Encoding]::ASCII.GetString($bytes)
+          if (!$pjl.Contains('@PJL ENTER LANGUAGE=PCLXL') -or !$pjl.Contains('@PJL SET RESOLUTION=600')) { throw 'Missing PCL XL language or 600-dpi driver selection' }
+      - name: Render the captured PCL XL stream with GhostPCL
+        run: |
+          Invoke-WebRequest -Uri 'https://github.com/ArtifexSoftware/ghostpdl-downloads/releases/download/gs10080/ghostpcl-10.08.0-win64.zip' -OutFile ghostpcl.zip
+          if ((Get-FileHash ghostpcl.zip -Algorithm SHA256).Hash -ne 'E3950C0B21ED687F0609AC5A6EC0DA57ECB5160FB2F68832E3E9309A0B3491C7') { throw 'Unexpected GhostPCL archive' }
+          Expand-Archive -LiteralPath ghostpcl.zip -DestinationPath ghostpcl
+          $exe = @(Get-ChildItem ghostpcl -Filter 'gpcl*win64.exe' -Recurse)
+          if ($exe.Count -ne 1) { throw 'Expected one GhostPCL executable' }
+          $out = New-Item -ItemType Directory decoded
+          & $exe[0].FullName -dSAFER -dBATCH -dNOPAUSE -sDEVICE=pnggray -r150 "-sOutputFile=$($out.FullName)/sheet-%d.png" evidence/candidate.prn
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if (@(Get-ChildItem decoded -Filter 'sheet-*.png').Count -ne 2) { throw 'Expected two decoded sheets' }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: decoded-brother-pcl
+          path: decoded
+  inspect:
+    needs: decode
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0
+        with:
+          name: decoded-brother-pcl
+          path: decoded
+      - uses: storytold/craft-common-actions/actions/install-apt-packages@58848078cd09e3ca182891a8b76ee979f1eb6e1c
+        with:
+          packages: tesseract-ocr python3-pil
+      - name: Verify A4 stock and the expected label on each sheet
+        shell: bash
+        run: |
+          set -euo pipefail
+          /usr/bin/python3 - <<'PY'
+          import json, re, subprocess
+          from pathlib import Path
+          from PIL import Image
+          results=[]
+          for number in (1,2):
+              p=Path(f"decoded/sheet-{number}.png")
+              with Image.open(p) as image:
+                  width,height=image.size
+              assert abs(width-1240)<=3 and abs(height-1754)<=3, (p,width,height)
+              words=subprocess.check_output(["tesseract",str(p),"stdout","--psm","6"],text=True)
+              assert re.search(rf"\bTest\s+Page\s+{number}\b",words,re.I), (p,words)
+              results.append({"sheet":number,"label":words.strip(),"pixels_at_150_dpi":[width,height]})
+          data=json.dumps(results,indent=2)
+          print(data)
+          Path("decoded/results.json").write_text(data)
+          PY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: brother-page-measurements
+          path: decoded/results.json
