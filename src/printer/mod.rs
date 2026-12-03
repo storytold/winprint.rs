@@ -7,6 +7,7 @@ mod pdfium;
 mod win_pdf;
 mod xps;
 
+pub use crate::utils::print_completion_source::JobStatus;
 pub use device::{DriverInfoError, PrinterDevice};
 pub use dxgi::{DxgiPrintContext, DxgiPrintContextError};
 pub use file::FilePrinter;

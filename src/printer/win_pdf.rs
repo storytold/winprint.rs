@@ -1,8 +1,10 @@
 use super::DxgiPrintContext;
 use super::DxgiPrintContextError;
+use super::JobStatus;
 use crate::printer::FilePrinter;
 use crate::printer::PrinterDevice;
 use crate::ticket::PrintTicket;
+use crate::utils::print_completion_source::StatusObserver;
 use std::path::Path;
 use thiserror::Error;
 use windows::core::HSTRING;
@@ -109,12 +111,37 @@ impl WinPdfPrinter {
         &self,
         path: &Path,
         options: PrintTicket,
-        mut progress: impl FnMut(u32, u32),
+        progress: impl FnMut(u32, u32),
     ) -> Result<(), WinPdfPrinterError> {
-        let context = DxgiPrintContext::new(
+        self.print_observing(path, options, progress, None)
+    }
+
+    /// Print and observe the first queue job ID and the terminal native package status.
+    /// The observer runs on the driver's event thread and may be called concurrently. It
+    /// receives at most two notifications and must return promptly. The terminal notification
+    /// completes before this method returns its terminal result. Some drivers supply no ID.
+    pub fn print_with_status(
+        &self,
+        path: &Path,
+        options: PrintTicket,
+        progress: impl FnMut(u32, u32),
+        observe: impl Fn(JobStatus) + Send + Sync + 'static,
+    ) -> Result<(), WinPdfPrinterError> {
+        self.print_observing(path, options, progress, Some(Box::new(observe)))
+    }
+
+    fn print_observing(
+        &self,
+        path: &Path,
+        options: PrintTicket,
+        mut progress: impl FnMut(u32, u32),
+        observe: Option<StatusObserver>,
+    ) -> Result<(), WinPdfPrinterError> {
+        let context = DxgiPrintContext::new_observing(
             &self.printer,
             &options,
             path.file_name().unwrap_or(path.as_ref()),
+            observe,
         )?;
         let dxgi_device = &context.dxgi_device;
         let print_control = &context.print_control;
