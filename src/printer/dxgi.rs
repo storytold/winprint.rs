@@ -4,6 +4,7 @@ use crate::ticket::ToDevModeError;
 use crate::utils::com::ComInitializer;
 use crate::utils::print_completion_source::PrintCompletionSource;
 use crate::utils::print_completion_source::PrintCompletionWaiter;
+use crate::utils::print_completion_source::StatusObserver;
 use crate::utils::wchar;
 use std::cmp::max;
 use std::ffi::OsStr;
@@ -160,7 +161,7 @@ impl DxgiPrintContext {
         options: &PrintTicket,
         job_name: &OsStr,
     ) -> Result<Self, DxgiPrintContextError> {
-        Self::with_font_subset(device, options, job_name, None)
+        Self::new_observing(device, options, job_name, None, None)
     }
 
     /// [`DxgiPrintContext::new`], with the print control embedding fonts as `font_subset` asks
@@ -170,6 +171,16 @@ impl DxgiPrintContext {
         options: &PrintTicket,
         job_name: &OsStr,
         font_subset: Option<D2D1_PRINT_FONT_SUBSET_MODE>,
+    ) -> Result<Self, DxgiPrintContextError> {
+        Self::new_observing(device, options, job_name, font_subset, None)
+    }
+
+    pub(super) fn new_observing(
+        device: &PrinterDevice,
+        options: &PrintTicket,
+        job_name: &OsStr,
+        font_subset: Option<D2D1_PRINT_FONT_SUBSET_MODE>,
+        observe: Option<StatusObserver>,
     ) -> Result<Self, DxgiPrintContextError> {
         let xps_driver = device.is_xps_driver().ok();
         let font_subset = font_subset.unwrap_or_else(|| font_subset_for(xps_driver));
@@ -208,11 +219,9 @@ impl DxgiPrintContext {
             // Windows.Data.Pdf renders a page on several worker threads that share this
             // device context. A single-threaded factory has no locking, so they race inside
             // d2d1.dll (access violations reading near null or calling freed memory).
-            let d2d_factory: ID2D1Factory1 = D2D1CreateFactory(
-                D2D1_FACTORY_TYPE_MULTI_THREADED,
-                Some(&d2d_factory_options),
-            )
-            .map_err(DxgiPrintContextError::InitializeDirectX)?;
+            let d2d_factory: ID2D1Factory1 =
+                D2D1CreateFactory(D2D1_FACTORY_TYPE_MULTI_THREADED, Some(&d2d_factory_options))
+                    .map_err(DxgiPrintContextError::InitializeDirectX)?;
 
             let d2d_device = d2d_factory
                 .CreateDevice(&dxgi_device)
@@ -252,8 +261,11 @@ impl DxgiPrintContext {
                 )
                 .map_err(DxgiPrintContextError::FailedToStartJob)?;
 
-            let completion_source =
-                PrintCompletionSource::new().map_err(DxgiPrintContextError::FailedToCreateEvent)?;
+            let completion_source = match observe {
+                Some(observe) => PrintCompletionSource::with_observer(Some(observe)),
+                None => PrintCompletionSource::new(),
+            }
+            .map_err(DxgiPrintContextError::FailedToCreateEvent)?;
             let completion_waiter = completion_source.waiter();
             let completion_source: IPrintDocumentPackageStatusEvent = completion_source.into();
             let cpc: IConnectionPointContainer = document_target
