@@ -7,8 +7,12 @@ mod pdfium;
 mod win_pdf;
 mod xps;
 
+pub use crate::utils::print_completion_source::JobStatus;
 pub use device::{DriverInfoError, PrinterDevice};
-pub use dxgi::{DxgiPrintContext, DxgiPrintContextError};
+pub use dxgi::{
+    font_subset_for, raster_dpi_for, DxgiPrintContext, DxgiPrintContextError,
+    GDI_DRIVER_MAX_RASTER_DPI,
+};
 pub use file::FilePrinter;
 pub use image::{ImagePrinter, ImagePrinterError};
 #[cfg(feature = "pdfium")]
