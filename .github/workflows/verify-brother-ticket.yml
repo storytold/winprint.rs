@@ -1,0 +1,41 @@
+name: Compare real Brother driver ticket construction and XPS submission
+on:
+  push:
+    branches: [verify/brother-default-ticket-4859]
+permissions:
+  contents: read
+jobs:
+  driver:
+    runs-on: windows-2025
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 3
+      - name: Build candidate and control with identical dependencies
+        run: |
+          New-Item -ItemType Directory probes | Out-Null
+          cargo generate-lockfile
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo build --locked --no-default-features --example brother_ticket_probe
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Copy-Item target/debug/examples/brother_ticket_probe.exe probes/candidate.exe
+          git restore --source=8b734a8fdee78d35b796c981a8fcf34d88131c13 -- src/ticket/builder.rs src/ticket/print_ticket.rs
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo build --locked --no-default-features --example brother_ticket_probe
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Copy-Item target/debug/examples/brother_ticket_probe.exe probes/control.exe
+          Copy-Item Cargo.lock probes/Cargo.lock
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: brother-ticket-probes
+          path: probes
+      - name: Compare one job per private Brother file queue
+        run: ./.github/qa/brother-ticket.ps1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: brother-ticket-evidence
+          path: brother-results
