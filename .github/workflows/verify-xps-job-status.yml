@@ -1,0 +1,27 @@
+name: Verify the native XPS queue observations
+on:
+  push:
+    branches: [verify/xps-job-status-4859]
+permissions:
+  contents: read
+jobs:
+  native-status:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Check observations and unchanged terminal completion behavior
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --no-default-features --lib completion_tests 2>&1 | tee xps-status.log
+          grep -E 'observed_queue_id_is_available_even_without_a_terminal_event.*ok' xps-status.log
+          grep -E 'the_first_queue_id_and_terminal_hresult_survive_repeated_callbacks.*ok' xps-status.log
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: xps-status-checks
+          path: xps-status.log
+          if-no-files-found: warn
