@@ -231,7 +231,7 @@ impl WinPdfPrinter {
                 let pdf_render_options = PDF_RENDER_PARAMS {
                     DestinationWidth: render_size_px.0,
                     DestinationHeight: render_size_px.1,
-                    IgnoreHighContrast: true.into(),
+                    IgnoreHighContrast: true,
                     ..Default::default()
                 };
                 let command_list = d2d_context
@@ -258,8 +258,8 @@ impl WinPdfPrinter {
                     .map_err(WinPdfPrinterError::RenderError)?;
 
                 let dx_size = D2D_SIZE_F {
-                    width: pdf_size.Width as f32,
-                    height: pdf_size.Height as f32,
+                    width: pdf_size.Width,
+                    height: pdf_size.Height,
                 };
                 print_control
                     .AddPage(&command_list, dx_size, None, None, None)

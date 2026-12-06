@@ -240,9 +240,9 @@ pub trait WithScoredProperties {
     /// Get the scored-property with the given name and namespace.
     fn get_scored_property(&self, name: &str, namespace: Option<&str>) -> Option<&ScoredProperty> {
         self.scored_properties().iter().find(|x| {
-            x.name.as_ref().map_or(false, |x| {
-                x.local_name == name && x.namespace_ref() == namespace
-            })
+            x.name
+                .as_ref()
+                .is_some_and(|x| x.local_name == name && x.namespace_ref() == namespace)
         })
     }
 }
