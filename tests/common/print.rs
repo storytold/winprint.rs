@@ -15,9 +15,7 @@ where
     print(device.device());
     wait_for_stable_file(device.file_path(), Duration::from_mins(10))
         .expect("PWG port file should settle after print");
-    let actual_pages =
-        loader::load_pages_from_pwg(device.file_path()).expect("decode PWG raster output");
-    return actual_pages;
+    loader::load_pages_from_pwg(device.file_path()).expect("decode PWG raster output")
 }
 
 /// Poll until `path` exists, is non-empty, and its size stops changing for
