@@ -1,8 +1,10 @@
 use super::DxgiPrintContext;
 use super::DxgiPrintContextError;
+use super::JobStatus;
 use crate::printer::FilePrinter;
 use crate::printer::PrinterDevice;
 use crate::ticket::PrintTicket;
+use crate::utils::print_completion_source::StatusObserver;
 use std::ffi::c_void;
 use std::path::Path;
 use std::sync::OnceLock;
@@ -19,6 +21,7 @@ use windows::Storage::Streams::IRandomAccessStream;
 use windows::Win32::Foundation::FreeLibrary;
 use windows::Win32::Foundation::E_POINTER;
 use windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_F;
+use windows::Win32::Graphics::Direct2D::D2D1_PRINT_FONT_SUBSET_MODE;
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::System::LibraryLoader::GetProcAddress;
 use windows::Win32::System::LibraryLoader::LoadLibraryExW;
@@ -136,6 +139,8 @@ fn create_pdf_renderer(
 pub struct WinPdfPrinter {
     printer: PrinterDevice,
     override_render_dpi: Option<(u32, u32)>,
+    max_render_dpi: Option<u32>,
+    override_font_subset: Option<D2D1_PRINT_FONT_SUBSET_MODE>,
 }
 
 impl WinPdfPrinter {
@@ -144,6 +149,8 @@ impl WinPdfPrinter {
         Self {
             printer,
             override_render_dpi: None,
+            max_render_dpi: None,
+            override_font_subset: None,
         }
     }
 
@@ -152,6 +159,32 @@ impl WinPdfPrinter {
     pub fn override_render_dpi(&mut self, x: u32, y: u32) {
         self.override_render_dpi = Some((x, y));
     }
+
+    /// Draw a page at no more than `dpi` on either axis. A job asking for more (or an
+    /// [`override_render_dpi`](Self::override_render_dpi) above it) is drawn at `dpi` on its
+    /// larger axis, the other axis scaled by the same factor.
+    pub fn max_render_dpi(&mut self, dpi: u32) {
+        self.max_render_dpi = Some(dpi);
+    }
+
+    /// Embed fonts as `mode` asks instead of as
+    /// [`font_subset_for`](crate::printer::font_subset_for) chooses for the printer's driver.
+    pub fn override_font_subset(&mut self, mode: D2D1_PRINT_FONT_SUBSET_MODE) {
+        self.override_font_subset = Some(mode);
+    }
+}
+
+/// `dpi` with its larger axis at most `max`, the other scaled by the same factor and never below 1.
+fn capped(dpi: (u32, u32), max: Option<u32>) -> (u32, u32) {
+    let Some(max) = max.filter(|&max| max > 0) else {
+        return dpi;
+    };
+    let larger = dpi.0.max(dpi.1);
+    if larger <= max {
+        return dpi;
+    }
+    let scale = |axis: u32| ((axis as u64 * max as u64 / larger as u64) as u32).max(1);
+    (scale(dpi.0), scale(dpi.1))
 }
 
 const DIP_PER_INCH: f32 = 96.0;
@@ -203,20 +236,50 @@ impl WinPdfPrinter {
         path: &Path,
         options: PrintTicket,
         ticket_converted: impl FnOnce(),
-        mut progress: impl FnMut(u32, u32),
+        progress: impl FnMut(u32, u32),
     ) -> Result<(), WinPdfPrinterError> {
-        // Before the job is created, so a system without the renderer gets no empty job.
+        self.print_observing(path, options, progress, None, ticket_converted)
+    }
+
+    /// Print and observe the first queue job ID and the terminal native package status.
+    /// The observer runs on the driver's event thread and may be called concurrently. It
+    /// receives at most two notifications and must return promptly. The terminal notification
+    /// completes before this method returns its terminal result. Some drivers supply no ID.
+    pub fn print_with_status(
+        &self,
+        path: &Path,
+        options: PrintTicket,
+        progress: impl FnMut(u32, u32),
+        observe: impl Fn(JobStatus) + Send + Sync + 'static,
+    ) -> Result<(), WinPdfPrinterError> {
+        self.print_observing(path, options, progress, Some(Box::new(observe)), || {})
+    }
+
+    fn print_observing(
+        &self,
+        path: &Path,
+        options: PrintTicket,
+        mut progress: impl FnMut(u32, u32),
+        observe: Option<StatusObserver>,
+        ticket_converted: impl FnOnce(),
+    ) -> Result<(), WinPdfPrinterError> {
+        // Check for the renderer before opening the spooler job.
         let create_renderer = pdf_create_renderer()?;
-        let context = DxgiPrintContext::new_with_ticket_hook(
+        let context = DxgiPrintContext::new_observing(
             &self.printer,
             &options,
             path.file_name().unwrap_or(path.as_ref()),
+            self.override_font_subset,
+            observe,
             ticket_converted,
         )?;
         let dxgi_device = &context.dxgi_device;
         let print_control = &context.print_control;
         let d2d_context = &context.d2d_context;
-        let render_dpi = self.override_render_dpi.unwrap_or(context.dpi);
+        let render_dpi = capped(
+            self.override_render_dpi.unwrap_or(context.dpi),
+            self.max_render_dpi,
+        );
         let scale = (
             render_dpi.0 as f32 / DIP_PER_INCH,
             render_dpi.1 as f32 / DIP_PER_INCH,
@@ -473,6 +536,17 @@ mod tests {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("test_data/test_document.pdf");
         pdf.override_render_dpi(1600, 1600);
         pdf.print(path.as_path(), Default::default()).unwrap();
+    }
+
+    #[test]
+    fn the_render_resolution_is_capped_on_its_larger_axis() {
+        use super::capped;
+        assert_eq!(capped((600, 600), Some(300)), (300, 300));
+        assert_eq!(capped((600, 1200), Some(300)), (150, 300));
+        assert_eq!(capped((200, 200), Some(300)), (200, 200));
+        assert_eq!(capped((600, 600), None), (600, 600));
+        assert_eq!(capped((600, 600), Some(0)), (600, 600));
+        assert_eq!(capped((1, 9600), Some(300)), (1, 300));
     }
 
     #[test]

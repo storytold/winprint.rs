@@ -12,8 +12,8 @@ use uuid::Uuid;
 
 /// Defines a virtual "print-to-file" device backed by a built-in Windows driver.
 ///
-/// Implement this trait to expose additional file-based drivers. Two built-in providers are
-/// shipped: [`PwgRaster`] and [`Pdf`].
+/// Implement this trait to expose additional file-based drivers. Three built-in providers are
+/// shipped: [`PwgRaster`], [`Pdf`] and [`GenericTextOnly`].
 pub trait FilePrinterProvider {
     /// Returns the Windows driver name (as accepted by `Add-Printer -DriverName`) to use for the
     /// virtual printer.
@@ -33,6 +33,16 @@ pub struct Pdf;
 impl FilePrinterProvider for Pdf {
     fn driver_name() -> &'static str {
         "Microsoft Print To PDF"
+    }
+}
+
+/// A built-in [`FilePrinterProvider`] backed by the `Generic / Text Only` driver: a v3 (GDI)
+/// driver, so Windows converts an XPS job to GDI before the driver prints it. It writes each
+/// page's text followed by a form feed.
+pub struct GenericTextOnly;
+impl FilePrinterProvider for GenericTextOnly {
+    fn driver_name() -> &'static str {
+        "Generic / Text Only"
     }
 }
 
