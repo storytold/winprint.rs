@@ -62,10 +62,9 @@ fn run_powershell(context: &str, script: &str) -> io::Result<()> {
         .args(["-NoProfile", "-Command", script])
         .status()?;
     if !status.success() {
-        return Err(io::Error::new(
-            io::ErrorKind::Other,
-            format!("powershell failed during {context}: exit status {status:?}"),
-        ));
+        return Err(io::Error::other(format!(
+            "powershell failed during {context}: exit status {status:?}"
+        )));
     }
     Ok(())
 }
@@ -83,10 +82,7 @@ fn printer_name_for(port_path: &str) -> String {
 fn make_temp_port_path() -> io::Result<PathBuf> {
     let uuid = Uuid::new_v4();
     let mut p = std::env::temp_dir().canonicalize()?;
-    p.push(format!(
-        "winprint-file-device-{}.prn",
-        uuid.as_simple().to_string()
-    ));
+    p.push(format!("winprint-file-device-{}.prn", uuid.as_simple()));
     Ok(p)
 }
 
@@ -237,7 +233,7 @@ impl<T: FilePrinterProvider> FilePrinterDevice<T> {
         let port_str = port_path
             .to_str()
             .ok_or(io::Error::other("contains non-Unicode chars in path"))?;
-        let printer_name = printer_name_for(&port_str);
+        let printer_name = printer_name_for(port_str);
 
         let script = format!(
             r#"
@@ -248,14 +244,14 @@ if (-not (Get-PrinterPort -Name {port_q} -ErrorAction SilentlyContinue)) {{
 }}
 Add-Printer -Name {name_q} -PortName {port_q} -DriverName {driver_q}
 "#,
-            port_q = ps_quote(&port_str),
+            port_q = ps_quote(port_str),
             name_q = ps_quote(&printer_name),
             driver_q = ps_quote(driver),
         );
         run_powershell("add printer", &script)?;
 
         let device = PrinterDevice::all()
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("enumerate printers: {e:?}")))?
+            .map_err(|e| io::Error::other(format!("enumerate printers: {e:?}")))?
             .into_iter()
             .find(|p| p.name() == printer_name)
             .ok_or_else(|| {

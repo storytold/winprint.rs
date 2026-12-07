@@ -22,7 +22,7 @@ fn pdfium_visual_regression() {
     let actual_pages = print::print_pages(|device| {
         let origin = visual_regression_dir.join("data.pdf");
         let printer = PdfiumPrinter::new(device.clone());
-        let capabilities = PrintCapabilities::fetch(&device).unwrap();
+        let capabilities = PrintCapabilities::fetch(device).unwrap();
         let media_size = capabilities
             .page_media_sizes()
             .find(|x| x.as_predefined_name() == Some(PredefinedMediaName::ISOA4))
