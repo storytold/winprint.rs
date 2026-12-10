@@ -1,6 +1,7 @@
 mod device;
 mod dxgi;
 mod file;
+mod gdi_pdf;
 mod image;
 #[cfg(feature = "pdfium")]
 mod pdfium;
@@ -14,6 +15,7 @@ pub use dxgi::{
     GDI_DRIVER_MAX_RASTER_DPI,
 };
 pub use file::FilePrinter;
+pub use gdi_pdf::{GdiPdfPrinter, GdiPdfPrinterError, GdiPdfScaling};
 pub use image::{ImagePrinter, ImagePrinterError};
 #[cfg(feature = "pdfium")]
 pub use pdfium::{PdfiumPrinter, PdfiumPrinterError};

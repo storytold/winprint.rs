@@ -369,7 +369,7 @@ fn open_document_stream(path: &Path) -> Result<IRandomAccessStream, WinPdfPrinte
         .map_err(WinPdfPrinterError::FailedToOpenDocument)
 }
 
-fn load_document(path: &Path) -> Result<PdfDocument, WinPdfPrinterError> {
+pub(crate) fn load_document(path: &Path) -> Result<PdfDocument, WinPdfPrinterError> {
     let stream = open_document_stream(path)?;
     PdfDocument::LoadFromStreamAsync(&stream)
         .map_err(WinPdfPrinterError::FailedToOpenDocument)?
