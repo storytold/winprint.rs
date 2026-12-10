@@ -13,12 +13,13 @@ This crate interfaces with several Windows API functions, necessitating the use 
 ### Testing on Windows
 Just run `cargo test` on a Windows machine, null printer will be automatically created and used for testing. The tests cover basic printer operations like getting printer information, writing to the printer, etc.
 
-Three visual regression tests also run under the `test-utils` feature (plus
-`pdfium` for the PDF test):
+Four visual regression tests also run under the `test-utils` feature (plus
+`pdfium` for the PDFium test):
 
 - `tests/visual_regression_pdfium.rs` — `PdfiumPrinter`
 - `tests/visual_regression_xps.rs` — `XpsPrinter`
 - `tests/visual_regression_image.rs` — `ImagePrinter`
+- `tests/visual_regression_gdi_pdf.rs`: `GdiPdfPrinter`
 
 Each prints the matching origin file from
 `test_data/visual_regression/<kind>/origin.*` through a virtual Microsoft PWG
@@ -95,6 +96,30 @@ The narrow changes used by craft-print are:
   once the ticket has been converted to a `DEVMODE`, after the PrintTicket provider is
   closed and before the spooler job is created. `print_with_progress` and
   `DxgiPrintContext::new` are unchanged.
+- `GdiPdfPrinter` prints a PDF as one GDI document, each page a bitmap drawn by
+  `StretchDIBits`, for a printer whose driver does not render XPS
+  (`PrinterDevice::is_xps_driver` is `false`) and whose XPS path refuses a job, for
+  example with `E_PRINTTICKET_FORMAT` (0x80040003). Nothing in this crate chooses it
+  automatically. Its output is raster, so it does not suit cutters, plotters or other
+  devices that follow vector paths. Pages are rendered by Windows.Data.Pdf at the
+  device's resolution, at most `GDI_DRIVER_MAX_RASTER_DPI` (300) per axis and 12
+  megapixels, and drawn in bands of at most 4 MiB (one row where a row is larger).
+  Bands outside the printable area are not drawn. `GdiPdfScaling::ActualSize` (the
+  default) draws each page at its own size from the sheet's corner, as `WinPdfPrinter`
+  does; `GdiPdfScaling::FitToSheet` scales it to the sheet. The DC is created with the
+  ticket's DEVMODE, so copies, collation and two-sided printing apply to the whole
+  job, and a ticket that cannot become a DEVMODE is an error. The job ID from
+  `StartDoc` is followed in the spooler: printing returns `Ok` once the job is printed
+  or sent to the printer whole, `JobDropped` when the job is deleted before that,
+  `JobUnconfirmed` when it leaves the queue with neither status reported, and
+  `JobStalled` when the spooler reports nothing about it for two minutes, which leaves
+  the job in the queue. A failure before `EndDoc` aborts the document and waits up to
+  30 seconds for the job to leave the queue. `print_with_progress` and
+  `print_with_progress_and_ticket_hook` report progress and convert the ticket as
+  `WinPdfPrinter` does.
+- `ComInitializer` calls `CoUninitialize` only after a successful `CoInitializeEx`.
+  On a thread already in a single-threaded apartment, `CoInitializeEx` fails with
+  `RPC_E_CHANGED_MODE`, and the thread's apartment is left as it was.
 
 The shared completion state uses reference-counted Rust synchronization rather than
 an event HANDLE borrowed from the callback's lifetime. Applications must still check
