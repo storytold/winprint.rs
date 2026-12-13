@@ -86,6 +86,42 @@ fn make_temp_port_path() -> io::Result<PathBuf> {
     Ok(p)
 }
 
+/// PowerShell function `Remove-WinprintDevice <printer> <port>`, shared by the leftover sweep
+/// and `Drop`. It removes the printer and then its port.
+///
+/// `-Name` on `Get-Printer`, `Get-PrinterPort` and `Remove-PrinterPort` is a wildcard pattern,
+/// and file-port paths can hold `[`, `]` and `?` (`\\?\` paths). Lookups compare every name with
+/// `-eq`, and the port removal passes the name with each wildcard character escaped. The
+/// spooler refuses to remove a port that a printer still uses, so each pass removes the printer
+/// if it is still listed, reads the printer list again, and removes the port only when no
+/// printer uses it. A port that another printer uses is left in place. After the removal the
+/// function reads the port list again to confirm the port is gone. It makes at most three passes
+/// and then writes a warning.
+const REMOVE_DEVICE_FUNCTION: &str = r#"
+function Remove-WinprintDevice {
+    param([string]$PrinterName, [string]$PortName)
+    $pattern = [regex]::Replace($PortName, '[*?\[\]`]', '`$0')
+    for ($pass = 1; $pass -le 3; $pass++) {
+        # A failed lookup ends the pass with a warning; it never counts as the port being gone.
+        try {
+            foreach ($p in @(Get-Printer | Where-Object { $_.Name -eq $PrinterName })) {
+                try { Remove-Printer -InputObject $p }
+                catch { Write-Warning ("Remove-Printer {0} failed: {1}" -f $p.Name, $_.Exception.Message) }
+            }
+            if (@(Get-Printer | Where-Object { $_.PortName -eq $PortName }).Count -ne 0) { continue }
+            if (@(Get-PrinterPort | Where-Object { $_.Name -eq $PortName }).Count -eq 0) { return }
+            # File-port names contain path separators; the explicit local server keeps the
+            # provider from reading the port name as a server or printer name.
+            try { Remove-PrinterPort -Name $pattern -ComputerName $env:COMPUTERNAME }
+            catch { Write-Warning ("Remove-PrinterPort {0} failed: {1}" -f $PortName, $_.Exception.Message) }
+            if (@(Get-PrinterPort | Where-Object { $_.Name -eq $PortName }).Count -eq 0) { return }
+        }
+        catch { Write-Warning ("Cleanup of printer port {0} failed: {1}" -f $PortName, $_.Exception.Message) }
+    }
+    Write-Warning ("Printer port {0} is still present" -f $PortName)
+}
+"#;
+
 /// Run the one-shot init script: install the driver and sweep away any leftover
 /// `file-device-*` printers owned by dead pids. Runs at most once per (process, driver).
 fn ensure_driver_and_cleanup(driver: &'static str) -> io::Result<()> {
@@ -95,7 +131,15 @@ fn ensure_driver_and_cleanup(driver: &'static str) -> io::Result<()> {
     if guard.contains(driver) {
         return Ok(());
     }
+    run_powershell(
+        "driver install + leftover cleanup",
+        &driver_and_cleanup_script(driver),
+    )?;
+    guard.insert(driver);
+    Ok(())
+}
 
+fn driver_and_cleanup_script(driver: &str) -> String {
     // NOTE: keep this script compatible with Windows PowerShell 5.1.
     //
     // Error-handling policy:
@@ -105,7 +149,7 @@ fn ensure_driver_and_cleanup(driver: &'static str) -> io::Result<()> {
     //     just removed is already gone because a sibling process also cleaned it") are wrapped
     //     in `try { ... } catch { Write-Warning ... }` so they are visibly reported but do
     //     not abort the whole sweep.
-    let script = format!(
+    format!(
         r#"
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2
@@ -145,6 +189,8 @@ function Convert-FromBase58 {{
     return ,$bytes
 }}
 
+{remove_device_fn}
+
 $sha256 = [System.Security.Cryptography.SHA256]::Create()
 
 $printers = Get-Printer | Where-Object {{
@@ -174,17 +220,9 @@ foreach ($p in $printers) {{
     }}
     if (-not $eq) {{ continue }}
 
-    # Expected-to-possibly-fail operations (racing cleanups, transient spooler state, ...):
-    # wrap in try/catch so a single stale entry doesn't abort the whole sweep.
-    try {{ Remove-Printer -InputObject $p }}
-    catch {{ Write-Warning ("Remove-Printer {{0}} failed: {{1}}" -f $p.Name, $_.Exception.Message) }}
-
-    if ($port = Get-PrinterPort -Name $portName -ErrorAction SilentlyContinue) {{
-        # File-port names contain path separators; explicitly select the local server
-        # so the provider does not interpret the port name as a server/printer name.
-        try {{ Remove-PrinterPort -Name $portName -ComputerName $env:COMPUTERNAME }}
-        catch {{ Write-Warning ("Remove-PrinterPort {{0}} failed: {{1}}" -f $portName, $_.Exception.Message) }}
-    }}
+    # Expected-to-possibly-fail operations (racing cleanups, transient spooler state, ...)
+    # write warnings so a single stale entry doesn't abort the whole sweep.
+    Remove-WinprintDevice $p.Name $portName
     if (Test-Path -LiteralPath $portName) {{
         try {{ Remove-Item -LiteralPath $portName -Force }}
         catch {{ Write-Warning ("Remove-Item {{0}} failed: {{1}}" -f $portName, $_.Exception.Message) }}
@@ -192,10 +230,8 @@ foreach ($p in $printers) {{
 }}
 "#,
         driver_q = ps_quote(driver),
-    );
-    run_powershell("driver install + leftover cleanup", &script)?;
-    guard.insert(driver);
-    Ok(())
+        remove_device_fn = REMOVE_DEVICE_FUNCTION,
+    )
 }
 
 /// A virtual "print-to-file" printer device backed by a built-in Windows driver.
@@ -303,18 +339,12 @@ fn printer_cleanup_script(printer_name: &str, port_name: &str) -> String {
         r#"
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2
-if ($p = Get-Printer -Name {name_q} -ErrorAction SilentlyContinue) {{
-    try {{ Remove-Printer -InputObject $p }}
-    catch {{ Write-Warning ("Remove-Printer {{0}} failed: {{1}}" -f {name_q}, $_.Exception.Message) }}
-}}
-if ($port = Get-PrinterPort -Name {port_q} -ErrorAction SilentlyContinue) {{
-    # Explicit local server avoids provider name validation on file-port paths.
-    try {{ Remove-PrinterPort -Name {port_q} -ComputerName $env:COMPUTERNAME }}
-    catch {{ Write-Warning ("Remove-PrinterPort failed: {{0}}" -f $_.Exception.Message) }}
-}}
+{remove_device_fn}
+Remove-WinprintDevice {name_q} {port_q}
 "#,
         name_q = ps_quote(printer_name),
         port_q = ps_quote(port_name),
+        remove_device_fn = REMOVE_DEVICE_FUNCTION,
     )
 }
 
@@ -352,28 +382,40 @@ if ($ports.Count -ne 0) {{ throw 'printer port still present after drop' }}
         run_powershell("verify port removal", &script).unwrap();
     }
 
-    #[test]
-    fn cleanup_removes_file_ports_on_the_explicit_local_server() {
-        // Shadow the print cmdlets: this exercises the real generated script and its
-        // parameter binding without installing/deleting a system printer or port.
-        for port in [
-            r"C:\Temp\test.prn",
-            r"C:\Temp\it's a [test], file.prn",
-            r"\\?\C:\Temp\test.prn",
-        ] {
-            let setup = format!(
-                "$script:expectedPort = {}; $script:portRemoved = $false;",
-                ps_quote(port)
-            );
-            let stubs = r#"
+    /// Shadows the print cmdlets with a model of the spooler: one port and one printer on it,
+    /// named `printer`. Like the real cmdlets, `-Name` on `Get-Printer`, `Get-PrinterPort` and
+    /// `Remove-PrinterPort` is a wildcard pattern, and `Remove-PrinterPort` fails while a
+    /// printer uses the port. `Remove-Printer` fails for its first `printer_failures` calls, and
+    /// `Get-PrinterPort` for its first `$script:portLookupFailures` calls.
+    /// `$script:removedInUse` records an attempt to remove the port while it was in use.
+    fn spooler_stubs(port: &str, printer: &str, printer_failures: u32) -> String {
+        let setup = format!(
+            r#"$script:ports = @({port_q})
+$script:printers = @([pscustomobject]@{{ Name = {name_q}; PortName = {port_q}; Type = 'Local'; DriverName = 'test driver' }})
+$script:printerFailures = {printer_failures}
+$script:portLookupFailures = 0
+$script:removedInUse = $false
+"#,
+            port_q = ps_quote(port),
+            name_q = ps_quote(printer),
+        );
+        let stubs = r#"
 function Get-Printer {
     [CmdletBinding()] param([string]$Name)
-    return $null
+    if ($PSBoundParameters.ContainsKey('Name')) { return @($script:printers | Where-Object { $_.Name -like $Name }) }
+    return $script:printers
+}
+function Remove-Printer {
+    [CmdletBinding()] param([Parameter(Mandatory=$true)][object]$InputObject)
+    if ($script:printerFailures -gt 0) { $script:printerFailures--; throw 'The printer is busy.' }
+    $script:printers = @($script:printers | Where-Object { $_.Name -cne $InputObject.Name })
 }
 function Get-PrinterPort {
     [CmdletBinding()] param([string]$Name)
-    if ($Name -cne $script:expectedPort) { throw 'incorrect port lookup' }
-    return [pscustomobject]@{ Name = $Name }
+    if ($script:portLookupFailures -gt 0) { $script:portLookupFailures--; throw 'The RPC server is unavailable.' }
+    $all = @($script:ports | ForEach-Object { [pscustomobject]@{ Name = $_ } })
+    if ($PSBoundParameters.ContainsKey('Name')) { return @($all | Where-Object { $_.Name -like $Name }) }
+    return $all
 }
 function Remove-PrinterPort {
     [CmdletBinding(DefaultParameterSetName='Name')]
@@ -383,16 +425,134 @@ function Remove-PrinterPort {
         [string]$ComputerName
     )
     if ($PSCmdlet.ParameterSetName -ne 'Name') { throw 'object binding rejected for file port' }
-    if ($Name -cne $script:expectedPort) { throw 'incorrect port removal' }
     if ($ComputerName -cne $env:COMPUTERNAME) { throw 'file-port removal requires explicit local server' }
-    $script:portRemoved = $true
+    $matched = @($script:ports | Where-Object { $_ -like $Name })
+    if ($matched.Count -eq 0) { throw ('No MSFT_PrinterPort objects found with Name ' + $Name) }
+    foreach ($port in $matched) {
+        if (@($script:printers | Where-Object { $_.PortName -eq $port }).Count -ne 0) {
+            $script:removedInUse = $true
+            throw 'The port is in use.'
+        }
+    }
+    $script:ports = @($script:ports | Where-Object { $matched -notcontains $_ })
 }
 "#;
+        format!("{setup}\n{stubs}")
+    }
+
+    /// Port paths with spaces, an apostrophe, a comma, `[`, `]` and a `\\?\` prefix.
+    const CLEANUP_PORTS: [&str; 4] = [
+        r"C:\Temp\test.prn",
+        r"C:\Temp\it's a [test], file.prn",
+        r"\\?\C:\Temp\test.prn",
+        BRACKETED_PORT,
+    ];
+
+    #[test]
+    fn cleanup_removes_file_ports_on_the_explicit_local_server() {
+        // Shadow the print cmdlets: this exercises the real generated script and its
+        // parameter binding without installing/deleting a system printer or port.
+        for port in CLEANUP_PORTS {
             let script = format!(
-                "{setup}\n{stubs}\n{}\nif (-not $script:portRemoved) {{ throw 'port was not removed' }}",
+                r#"{}
+{}
+if ($script:printers.Count -ne 0) {{ throw 'printer was not removed' }}
+if ($script:ports.Count -ne 0) {{ throw 'port was not removed' }}
+"#,
+                spooler_stubs(port, "test fixture", 0),
                 printer_cleanup_script("test fixture", port)
             );
             run_powershell("quoted-name cleanup regression", &script).unwrap();
+        }
+    }
+
+    #[test]
+    fn cleanup_removes_the_port_once_a_failed_printer_removal_succeeds() {
+        for port in CLEANUP_PORTS {
+            let script = format!(
+                r#"{}
+{}
+if ($script:removedInUse) {{ throw 'the port was removed while a printer used it' }}
+if ($script:printers.Count -ne 0) {{ throw 'printer was not removed' }}
+if ($script:ports.Count -ne 0) {{ throw 'port was not removed' }}
+"#,
+                spooler_stubs(port, "test fixture", 1),
+                printer_cleanup_script("test fixture", port)
+            );
+            run_powershell("cleanup after a failed printer removal", &script).unwrap();
+        }
+    }
+
+    #[test]
+    fn cleanup_keeps_a_port_that_a_printer_still_uses() {
+        for port in CLEANUP_PORTS {
+            let script = format!(
+                r#"{}
+{}
+if ($script:removedInUse) {{ throw 'the port was removed while a printer used it' }}
+if ($script:ports.Count -ne 1) {{ throw 'the port in use was removed' }}
+"#,
+                spooler_stubs(port, "test fixture", u32::MAX),
+                printer_cleanup_script("test fixture", port)
+            );
+            run_powershell("cleanup with a printer that stays", &script).unwrap();
+        }
+    }
+
+    #[test]
+    fn cleanup_removes_the_port_after_a_failed_port_lookup() {
+        let script = format!(
+            r#"{}
+$script:portLookupFailures = 1
+{}
+if ($script:printers.Count -ne 0) {{ throw 'printer was not removed' }}
+if ($script:ports.Count -ne 0) {{ throw 'port was not removed' }}
+"#,
+            spooler_stubs(BRACKETED_PORT, "test fixture", 0),
+            printer_cleanup_script("test fixture", BRACKETED_PORT)
+        );
+        run_powershell("cleanup after a failed port lookup", &script).unwrap();
+    }
+
+    #[test]
+    fn cleanup_keeps_another_printer_on_the_port_and_the_port() {
+        for port in CLEANUP_PORTS {
+            let script = format!(
+                r#"{}
+$script:printers += [pscustomobject]@{{ Name = 'other queue'; PortName = {}; Type = 'Local'; DriverName = 'test driver' }}
+{}
+if ($script:removedInUse) {{ throw 'the port was removed while a printer used it' }}
+if (@($script:printers | Where-Object {{ $_.Name -ceq 'test fixture' }}).Count -ne 0) {{ throw 'printer was not removed' }}
+if (@($script:printers | Where-Object {{ $_.Name -ceq 'other queue' }}).Count -ne 1) {{ throw 'the other printer was removed' }}
+if ($script:ports.Count -ne 1) {{ throw 'the port in use was removed' }}
+"#,
+                spooler_stubs(port, "test fixture", 0),
+                ps_quote(port),
+                printer_cleanup_script("test fixture", port)
+            );
+            run_powershell("cleanup with another printer on the port", &script).unwrap();
+        }
+    }
+
+    #[test]
+    fn the_leftover_sweep_removes_a_dead_process_printer_and_its_port() {
+        // The sweep removes a printer whose name carries the hash of its port and whose
+        // process is gone. The `Get-Process` stub reports every process as gone.
+        for port in CLEANUP_PORTS {
+            let script = format!(
+                r#"{}
+function Get-PrinterDriver {{ [CmdletBinding()] param([string]$Name) return [pscustomobject]@{{ Name = $Name }} }}
+function Get-Process {{ [CmdletBinding()] param([int]$Id) throw 'no such process' }}
+function Test-Path {{ [CmdletBinding()] param([string]$LiteralPath) return $false }}
+{}
+if ($script:removedInUse) {{ throw 'the port was removed while a printer used it' }}
+if ($script:printers.Count -ne 0) {{ throw 'printer was not removed' }}
+if ($script:ports.Count -ne 0) {{ throw 'port was not removed' }}
+"#,
+                spooler_stubs(port, &printer_name_for(port), 0),
+                driver_and_cleanup_script("test driver")
+            );
+            run_powershell("leftover sweep", &script).unwrap();
         }
     }
 
