@@ -56,8 +56,8 @@ pub struct DevMode(Vec<u8>);
 /// two version words.
 const DM_SIZE_AT: usize = 68;
 const DM_EXTRA_AT: usize = 70;
-/// The smallest DEVMODEW a driver writes (Windows 95's, up to `dmICMIntent`).
-const DM_MIN: usize = 156;
+/// The smallest public part of a DEVMODEW: the members up to `dmFields`.
+const DM_MIN: usize = 76;
 /// Larger blobs are not driver settings.
 const DM_MAX: usize = 1 << 20;
 
@@ -98,29 +98,48 @@ impl DevMode {
         DevMode::from_bytes(bytes.to_vec()).ok()
     }
 
+    /// The byte range of the public member at `at`, two bytes long, when the settings' own
+    /// `dmSize` covers it. An older DEVMODEW ends earlier, and its driver's private part starts
+    /// where the later members would be.
+    #[cfg(any(windows, test))]
+    fn public_word(&self, at: usize) -> Option<std::ops::Range<usize>> {
+        let size = self
+            .0
+            .get(DM_SIZE_AT..DM_SIZE_AT + 2)
+            .map(|w| usize::from(u16::from_le_bytes([w[0], w[1]])))?;
+        (at + 2 <= size.min(self.0.len())).then_some(at..at + 2)
+    }
+
     /// The application emits every copy as a page. Disable driver copies/collation too,
-    /// preserving the driver's private settings and all other public fields.
+    /// preserving the driver's private settings and all other public fields. A member the
+    /// settings are too old to have loses its `dmFields` flag instead.
     #[cfg(any(windows, test))]
     pub(crate) fn for_manual_copies(&self) -> Result<Self> {
-        let mut bytes = self.0.clone();
         let invalid = || PrintError::Invalid("printer settings are too short".into());
-        let fields: [u8; 4] = bytes
+        let mut fields = self
+            .0
             .get(72..76)
-            .and_then(|b| b.try_into().ok())
+            .and_then(|b| <[u8; 4]>::try_from(b).ok())
+            .map(u32::from_le_bytes)
             .ok_or_else(invalid)?;
-        let fields = u32::from_le_bytes(fields) | 0x100 | 0x8000; // DM_COPIES | DM_COLLATE
+        let mut bytes = self.0.clone();
+        // DM_COPIES with dmCopies 1, DM_COLLATE with dmCollate DMCOLLATE_FALSE.
+        for (flag, at, value) in [(0x100u32, 86, 1i16), (0x8000, 100, 0)] {
+            match self.public_word(at) {
+                Some(range) => {
+                    fields |= flag;
+                    bytes
+                        .get_mut(range)
+                        .ok_or_else(invalid)?
+                        .copy_from_slice(&value.to_le_bytes());
+                }
+                None => fields &= !flag,
+            }
+        }
         bytes
             .get_mut(72..76)
             .ok_or_else(invalid)?
             .copy_from_slice(&fields.to_le_bytes());
-        bytes
-            .get_mut(86..88)
-            .ok_or_else(invalid)?
-            .copy_from_slice(&1i16.to_le_bytes());
-        bytes
-            .get_mut(100..102)
-            .ok_or_else(invalid)?
-            .copy_from_slice(&0i16.to_le_bytes());
         Ok(Self(bytes))
     }
 
@@ -132,11 +151,13 @@ impl DevMode {
             .and_then(|b| <[u8; 4]>::try_from(b).ok())
             .map(u32::from_le_bytes);
         // dmFields identifies valid fields. A driver without hardware copies/collation may
-        // clear their flags and return unspecified values; those cannot multiply our pages.
-        fields.is_some_and(|f| {
-            (f & 0x100 == 0 || self.0.get(86..88) == Some(1i16.to_le_bytes().as_slice()))
-                && (f & 0x8000 == 0 || self.0.get(100..102) == Some(0i16.to_le_bytes().as_slice()))
-        })
+        // clear their flags and return unspecified values; those cannot multiply our pages,
+        // and neither can a member past `dmSize`, which these settings do not have.
+        let is = |at: usize, value: i16| {
+            self.public_word(at)
+                .is_none_or(|r| self.0.get(r) == Some(value.to_le_bytes().as_slice()))
+        };
+        fields.is_some_and(|f| (f & 0x100 == 0 || is(86, 1)) && (f & 0x8000 == 0 || is(100, 0)))
     }
 
     /// Hex, for JSON parameters and remembered print settings.
@@ -433,7 +454,12 @@ mod tests {
     fn devmode_checks_its_own_sizes_and_round_trips_hex() {
         let d = DevMode::from_bytes(devmode(220, 1200)).unwrap();
         assert_eq!(DevMode::from_hex(&d.to_hex()).unwrap(), d);
-        for bad in [vec![], vec![0; 40], devmode(100, 0), {
+        // An older, shorter DEVMODEW is settings as long as its public part reaches `dmFields`.
+        for short in [devmode(76, 0), devmode(76, 40), devmode(100, 0)] {
+            let d = DevMode::from_bytes(short).unwrap();
+            assert_eq!(DevMode::from_hex(&d.to_hex()).unwrap(), d);
+        }
+        for bad in [vec![], vec![0; 40], devmode(75, 0), devmode(74, 40), {
             let mut b = devmode(220, 10);
             b.pop();
             b
@@ -463,8 +489,14 @@ mod tests {
         // An empty buffer, and settings whose own sizes are too small to be settings.
         assert_eq!(DevMode::in_buffer(&[], 0), None);
         let mut short = vec![0u8; 8];
-        short.extend_from_slice(&devmode(100, 0));
+        short.extend_from_slice(&devmode(75, 0));
         assert_eq!(DevMode::in_buffer(&short, 8), None);
+        let mut older = vec![0u8; 8];
+        older.extend_from_slice(&devmode(76, 24));
+        assert_eq!(
+            DevMode::in_buffer(&older, 8).map(|d| d.as_bytes().len()),
+            Some(100)
+        );
         // The largest private part a header can describe is read whole, and nothing after it.
         let mut big = devmode(220, u16::MAX);
         big.extend_from_slice(&[0xa5; 16]);
@@ -502,6 +534,51 @@ mod tests {
             !DevMode::from_bytes(ignored).unwrap().has_manual_copies(),
             "active driver fields must retain our copy policy"
         );
+    }
+
+    /// An older DEVMODEW ends before `dmCopies` or `dmCollate`; the bytes where those members
+    /// would be belong to the driver's private part.
+    #[test]
+    fn manual_copies_leave_a_short_devmode_private_part_alone() {
+        for (size, copies_in_public_part) in [(76u16, false), (88, true), (100, true)] {
+            let mut bytes = devmode(size, 32);
+            bytes[72..76].copy_from_slice(&0x8100u32.to_le_bytes());
+            if copies_in_public_part {
+                bytes[86..88].copy_from_slice(&7i16.to_le_bytes());
+            }
+            bytes[usize::from(size)..].fill(0x5a);
+            let original = DevMode::from_bytes(bytes).unwrap();
+            assert_eq!(
+                original.has_manual_copies(),
+                !copies_in_public_part,
+                "{size}: only a dmCopies in the public part can multiply pages"
+            );
+            let normalized = original.for_manual_copies().unwrap();
+            let b = normalized.as_bytes();
+            assert_eq!(
+                &b[usize::from(size)..],
+                &original.as_bytes()[usize::from(size)..],
+                "{size}: private part changed"
+            );
+            let fields = u32::from_le_bytes(b[72..76].try_into().unwrap());
+            assert_eq!(
+                fields & 0x8000,
+                0,
+                "{size}: dmCollate is not in the public part"
+            );
+            if copies_in_public_part {
+                assert_eq!(fields & 0x100, 0x100, "{size}");
+                assert_eq!(&b[86..88], &1i16.to_le_bytes(), "{size}");
+            } else {
+                assert_eq!(
+                    fields & 0x100,
+                    0,
+                    "{size}: dmCopies is not in the public part"
+                );
+            }
+            assert!(normalized.has_manual_copies(), "{size}");
+            assert_eq!(normalized.for_manual_copies().unwrap(), normalized);
+        }
     }
 
     #[test]
