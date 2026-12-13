@@ -235,19 +235,7 @@ impl<T: FilePrinterProvider> FilePrinterDevice<T> {
             .ok_or(io::Error::other("contains non-Unicode chars in path"))?;
         let printer_name = printer_name_for(port_str);
 
-        let script = format!(
-            r#"
-$ErrorActionPreference = 'Stop'
-Set-StrictMode -Version 2
-if (-not (Get-PrinterPort -Name {port_q} -ErrorAction SilentlyContinue)) {{
-    Add-PrinterPort -Name {port_q}
-}}
-Add-Printer -Name {name_q} -PortName {port_q} -DriverName {driver_q}
-"#,
-            port_q = ps_quote(port_str),
-            name_q = ps_quote(&printer_name),
-            driver_q = ps_quote(driver),
-        );
+        let script = printer_add_script(&printer_name, port_str, driver);
         run_powershell("add printer", &script)?;
 
         let device = PrinterDevice::all()
@@ -279,6 +267,35 @@ Add-Printer -Name {name_q} -PortName {port_q} -DriverName {driver_q}
     pub fn file_path(&self) -> &Path {
         &self.port_path
     }
+}
+
+fn printer_add_script(printer_name: &str, port_name: &str, driver: &str) -> String {
+    // `Add-PrinterPort` can fail with "The specified port already exists" (HRESULT 0x800700b7)
+    // for a port name that no earlier call used. The name holds a fresh UUID, so when a port
+    // with that name exists after the failure, the script keeps it and adds the printer. When
+    // the port does not exist, the script stops with the error. `Get-PrinterPort -Name` reads
+    // `[` and `]` as wildcards, so the lookup compares every port's name with `-eq` instead.
+    format!(
+        r#"
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version 2
+function Test-WinprintPort {{
+    @(Get-PrinterPort | Where-Object {{ $_.Name -eq {port_q} }}).Count -ne 0
+}}
+if (-not (Test-WinprintPort)) {{
+    try {{ Add-PrinterPort -Name {port_q} }}
+    catch {{
+        $addError = $_
+        if (-not (Test-WinprintPort)) {{ throw $addError }}
+        Write-Warning ("Add-PrinterPort failed, but the port exists: {{0}}" -f $addError.Exception.Message)
+    }}
+}}
+Add-Printer -Name {name_q} -PortName {port_q} -DriverName {driver_q}
+"#,
+        port_q = ps_quote(port_name),
+        name_q = ps_quote(printer_name),
+        driver_q = ps_quote(driver),
+    )
 }
 
 fn printer_cleanup_script(printer_name: &str, port_name: &str) -> String {
@@ -377,6 +394,69 @@ function Remove-PrinterPort {
             );
             run_powershell("quoted-name cleanup regression", &script).unwrap();
         }
+    }
+
+    /// A port path with `[` and `]`, which `Get-PrinterPort -Name` reads as wildcards.
+    const BRACKETED_PORT: &str = r"\\?\C:\Temp\[build]\test.prn";
+
+    /// Shadows the print cmdlets so that `Add-PrinterPort` fails with "already exists".
+    /// `$registers` says whether the port exists once the failed add returns. Like the real
+    /// cmdlet, the `Get-PrinterPort` stub matches `-Name` as a wildcard pattern.
+    fn stubs_for_a_port_that_fails_to_add(port: &str, registers: bool) -> String {
+        let setup = format!(
+            "$script:expectedPort = {}; $script:registers = ${registers}; $script:portAdded = $false; $script:printerPort = $null;",
+            ps_quote(port)
+        );
+        let stubs = r#"
+function Get-PrinterPort {
+    [CmdletBinding()] param([string]$Name)
+    $ports = @()
+    if ($script:portAdded) { $ports = @([pscustomobject]@{ Name = $script:expectedPort }) }
+    if ($PSBoundParameters.ContainsKey('Name')) { return @($ports | Where-Object { $_.Name -like $Name }) }
+    return $ports
+}
+function Add-PrinterPort {
+    [CmdletBinding()] param([string]$Name)
+    if ($Name -cne $script:expectedPort) { throw 'incorrect port added' }
+    $script:portAdded = $script:registers
+    throw 'The specified port already exists.'
+}
+function Add-Printer {
+    [CmdletBinding()] param([string]$Name, [string]$PortName, [string]$DriverName)
+    $script:printerPort = $PortName
+}
+"#;
+        format!("{setup}\n{stubs}")
+    }
+
+    #[test]
+    fn a_port_present_after_a_failed_add_still_gets_its_printer() {
+        let script = format!(
+            "{}\n{}\nif ($script:printerPort -cne $script:expectedPort) {{ throw 'printer was not added on the port' }}",
+            stubs_for_a_port_that_fails_to_add(BRACKETED_PORT, true),
+            printer_add_script("test fixture", BRACKETED_PORT, "test driver")
+        );
+        run_powershell("add printer after a failed port add", &script).unwrap();
+    }
+
+    #[test]
+    fn a_port_missing_after_a_failed_add_stops_with_the_add_error() {
+        let script = format!(
+            r#"{}
+$script:stopped = $false
+try {{
+{}
+}} catch {{
+    if ($_.Exception.Message -cne 'The specified port already exists.') {{ throw ('unexpected error: ' + $_.Exception.Message) }}
+    $script:stopped = $true
+}}
+if (-not $script:stopped) {{ throw 'the script did not stop' }}
+if ($null -ne $script:printerPort) {{ throw 'a printer was added without its port' }}
+"#,
+            stubs_for_a_port_that_fails_to_add(BRACKETED_PORT, false),
+            printer_add_script("test fixture", BRACKETED_PORT, "test driver")
+        );
+        run_powershell("add printer after a failed port add", &script).unwrap();
     }
 
     #[test]
