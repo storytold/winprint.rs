@@ -1,4 +1,5 @@
 use std::mem::ManuallyDrop;
+use std::num::NonZeroU32;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 use windows::core::w;
@@ -25,21 +26,46 @@ use windows::Win32::{
 };
 use windows_implement::implement;
 
-// The waiter owns the shared state independently of the COM event sink. A late callback
-// cannot use a closed HANDLE, and completion cannot be mistaken for success.
-type CompletionState = Arc<(Mutex<Option<Result<(), HRESULT>>>, Condvar)>;
+/// A status supplied by the Windows XPS package target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct JobStatus {
+    /// The spooler's job identifier, when Windows assigned one.
+    pub job_id: Option<NonZeroU32>,
+    /// The native `PrintDocumentPackageCompletion` value.
+    pub completion: i32,
+    /// The raw package status HRESULT supplied by the driver.
+    pub hresult: i32,
+}
+
+pub(crate) type StatusObserver = Box<dyn Fn(JobStatus) + Send + Sync>;
+
+#[derive(Default)]
+struct StatusState {
+    job_id: Option<NonZeroU32>,
+    terminal: Option<Result<(), HRESULT>>,
+    // Keep the worker alive until the terminal observation has been delivered.
+    terminal_delivered: bool,
+}
+
+// The waiter owns the state independently of the COM event sink.
+type CompletionState = Arc<(Mutex<StatusState>, Condvar)>;
 const CANCELED: HRESULT = HRESULT(0x800704C7_u32 as i32);
 const TIMED_OUT: HRESULT = HRESULT(0x800705B4_u32 as i32);
 
 #[implement(IPrintDocumentPackageStatusEvent, IDispatch)]
 pub struct PrintCompletionSource {
     state: CompletionState,
+    observe: Option<StatusObserver>,
 }
 
 impl PrintCompletionSource {
     pub fn new() -> windows::core::Result<Self> {
+        Self::with_observer(None)
+    }
+    pub(crate) fn with_observer(observe: Option<StatusObserver>) -> windows::core::Result<Self> {
         Ok(Self {
-            state: Arc::new((Mutex::new(None), Condvar::new())),
+            state: Arc::new((Mutex::new(StatusState::default()), Condvar::new())),
+            observe,
         })
     }
     pub fn waiter(&self) -> PrintCompletionWaiter {
@@ -50,33 +76,54 @@ impl PrintCompletionSource {
     fn record(&self, status: &PrintDocumentPackageStatus) -> windows::core::Result<()> {
         let result = match status.Completion {
             #[allow(non_upper_case_globals)]
-            PrintDocumentPackageCompletion_Completed => status.PackageStatus.ok(),
+            PrintDocumentPackageCompletion_Completed => Some(status.PackageStatus.ok()),
             #[allow(non_upper_case_globals)]
-            PrintDocumentPackageCompletion_Canceled => Err(windows::core::Error::from_hresult(
-                if status.PackageStatus.is_err() {
+            PrintDocumentPackageCompletion_Canceled => Some(Err(
+                windows::core::Error::from_hresult(if status.PackageStatus.is_err() {
                     status.PackageStatus
                 } else {
                     CANCELED
-                },
+                }),
             )),
             #[allow(non_upper_case_globals)]
-            PrintDocumentPackageCompletion_Failed => Err(windows::core::Error::from_hresult(
+            PrintDocumentPackageCompletion_Failed => Some(Err(windows::core::Error::from_hresult(
                 if status.PackageStatus.is_err() {
                     status.PackageStatus
                 } else {
                     E_FAIL
                 },
-            )),
-            _ => return Ok(()),
+            ))),
+            _ => None,
         }
-        .map_err(|e| e.code());
+        .map(|result| result.map_err(|e| e.code()));
         let (state, ready) = &*self.state;
-        let mut terminal = state
-            .lock()
-            .map_err(|_| windows::core::Error::from_hresult(E_UNEXPECTED))?;
-        // Terminal state is immutable even if a driver sends repeated notifications.
-        if terminal.is_none() {
-            *terminal = Some(result);
+        let snapshot = {
+            let mut state = state
+                .lock()
+                .map_err(|_| windows::core::Error::from_hresult(E_UNEXPECTED))?;
+            if state.terminal.is_some() {
+                return Ok(());
+            }
+            let first_id = state.job_id.is_none() && status.JobId != 0;
+            if first_id {
+                state.job_id = NonZeroU32::new(status.JobId);
+            }
+            state.terminal = result;
+            (first_id || result.is_some()).then_some(JobStatus {
+                job_id: state.job_id,
+                completion: status.Completion.0,
+                hresult: status.PackageStatus.0,
+            })
+        };
+        if let (Some(observe), Some(snapshot)) = (&self.observe, snapshot) {
+            // Never run application code under the state lock or unwind through COM.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| observe(snapshot)));
+        }
+        if result.is_some() {
+            state
+                .lock()
+                .map_err(|_| windows::core::Error::from_hresult(E_UNEXPECTED))?
+                .terminal_delivered = true;
             ready.notify_all();
         }
         Ok(())
@@ -93,13 +140,13 @@ impl PrintCompletionWaiter {
     }
     fn wait_for(&self, timeout: Duration) -> windows::core::Result<()> {
         let (state, ready) = &*self.state;
-        let terminal = state
+        let state = state
             .lock()
             .map_err(|_| windows::core::Error::from_hresult(E_UNEXPECTED))?;
-        let (terminal, _) = ready
-            .wait_timeout_while(terminal, timeout, |s| s.is_none())
+        let (state, _) = ready
+            .wait_timeout_while(state, timeout, |state| !state.terminal_delivered)
             .map_err(|_| windows::core::Error::from_hresult(E_UNEXPECTED))?;
-        match *terminal {
+        match state.terminal.filter(|_| state.terminal_delivered) {
             Some(Ok(())) => Ok(()),
             Some(Err(code)) => Err(windows::core::Error::from_hresult(code)),
             None => Err(windows::core::Error::from_hresult(TIMED_OUT)),
@@ -219,6 +266,61 @@ mod completion_tests {
             PackageStatus: code,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn observed_queue_id_is_available_even_without_a_terminal_event() {
+        let (sender, received) = std::sync::mpsc::channel();
+        let source = PrintCompletionSource::with_observer(Some(Box::new(move |status| {
+            sender.send(status).unwrap();
+        })))
+        .unwrap();
+        let waiter = source.waiter();
+        let mut queued = status(PrintDocumentPackageCompletion_InProgress, HRESULT(0));
+        source.record(&queued).unwrap();
+        assert!(received.try_recv().is_err(), "zero is not a queue job ID");
+        queued.JobId = 42;
+        source.record(&queued).unwrap();
+        assert_eq!(received.try_recv().unwrap().job_id, NonZeroU32::new(42));
+        drop(source);
+        assert_eq!(
+            waiter.wait_for(Duration::ZERO).unwrap_err().code(),
+            TIMED_OUT
+        );
+    }
+
+    #[test]
+    fn the_first_queue_id_and_terminal_hresult_survive_repeated_callbacks() {
+        let (sender, received) = std::sync::mpsc::channel();
+        let source = PrintCompletionSource::with_observer(Some(Box::new(move |status| {
+            sender.send(status).unwrap();
+        })))
+        .unwrap();
+        let waiter = source.waiter();
+        let mut queued = status(PrintDocumentPackageCompletion_InProgress, HRESULT(0));
+        queued.JobId = 42;
+        source.record(&queued).unwrap();
+        queued.JobId = 99;
+        source.record(&queued).unwrap();
+        let code = HRESULT(0x80040003_u32 as i32);
+        let failed = status(PrintDocumentPackageCompletion_Failed, code);
+        source.record(&failed).unwrap();
+        source
+            .record(&status(
+                PrintDocumentPackageCompletion_Completed,
+                HRESULT(0),
+            ))
+            .unwrap();
+        let reported: Vec<_> = received.try_iter().collect();
+        assert_eq!(reported.len(), 2);
+        assert_eq!(reported[0].job_id, NonZeroU32::new(42));
+        assert_eq!(reported[1].job_id, NonZeroU32::new(42));
+        assert_eq!(
+            reported[1].completion,
+            PrintDocumentPackageCompletion_Failed.0
+        );
+        assert_eq!(reported[1].hresult, code.0);
+        assert_eq!(waiter.wait_for(Duration::ZERO).unwrap_err().code(), code);
     }
 
     #[test]

@@ -21,6 +21,7 @@ thiserror = "2.0"
 fmt-derive = "0.1"
 xml = "1.2"
 windows-core = "0.62"
+windows-numerics = "0.3"
 windows-implement = "0.60.2"
 
 [dependencies.windows]
@@ -45,21 +46,24 @@ features = [
     "Win32_Security",
     "Win32_Storage_Xps_Printing",
     "Win32_System_Com",
+    "Win32_System_LibraryLoader",
     "Win32_System_Ole",
     "Win32_System_Threading",
     "Win32_System_Variant",
+    "Win32_System_WinRT",
     "Win32_System_WinRT_Pdf",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ]
 
+# Only the `pdfium` feature's build script uses these, to download and verify PDFium.
 [build-dependencies]
-reqwest = { version = "0.13", features = ["blocking"] }
-flate2 = "1.1"
-tar = "0.4"
-sigstore-trust-root = { version = "0.6.5", default-features = false }
-sigstore-types = "0.6.5"
-sigstore-verify = { version = "0.6.5", default-features = false }
+reqwest = { version = "0.13", features = ["blocking"], optional = true }
+flate2 = { version = "1.1", optional = true }
+tar = { version = "0.4", optional = true }
+sigstore-trust-root = { version = "0.6.5", default-features = false, optional = true }
+sigstore-types = { version = "0.6.5", optional = true }
+sigstore-verify = { version = "0.6.5", default-features = false, optional = true }
 
 [dev-dependencies]
 ctor = "0.10"
@@ -74,7 +78,14 @@ tiff = "0.11"
 
 [features]
 default = ["pdfium"]
-pdfium = []
+pdfium = [
+    "dep:reqwest",
+    "dep:flate2",
+    "dep:tar",
+    "dep:sigstore-trust-root",
+    "dep:sigstore-types",
+    "dep:sigstore-verify",
+]
 test-utils = ["dep:sha2", "dep:bs58", "dep:uuid"]
 
 [package.metadata.docs.rs]

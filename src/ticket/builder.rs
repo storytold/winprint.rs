@@ -1,4 +1,4 @@
-use super::{PrintTicket, DEFAULT_PRINT_TICKET_XML};
+use super::PrintTicket;
 use crate::{
     printer::PrinterDevice,
     utils::{stream::copy_com_stream_to_vec, wchar},
@@ -39,16 +39,17 @@ pub enum PrintTicketBuilderError {
 }
 
 impl PrintTicketBuilder {
-    /// Create a new print ticket builder for the given printer device.
+    /// Start from this driver's job-scope defaults so private feature names survive merges.
+    /// Drivers that cannot supply a default ticket retain the empty base.
     pub fn new(device: &PrinterDevice) -> Result<Self, PrintTicketBuilderError> {
+        let xml = PrintTicket::default_for(device)
+            .unwrap_or_default()
+            .into_xml();
         let provider = unsafe {
             PTOpenProvider(PCWSTR(wchar::to_wide_chars(device.os_name()).as_ptr()), 1)
                 .map_err(PrintTicketBuilderError::OpenProviderFailed)?
         };
-        Ok(Self {
-            xml: DEFAULT_PRINT_TICKET_XML.into(),
-            provider,
-        })
+        Ok(Self { xml, provider })
     }
 
     /// Merge the given print ticket into the current print ticket.
@@ -137,5 +138,26 @@ mod tests {
             result,
             Err(PrintTicketBuilderError::MergePrintTicketsFailed(..))
         ));
+    }
+
+    #[test]
+    fn builder_starts_with_the_drivers_job_scope_ticket() {
+        let device = null_device::thread_local();
+        let builder = PrintTicketBuilder::new(&device).unwrap();
+        let base = builder.build().unwrap();
+        let defaults = PrintTicket::default_for(&device).unwrap();
+        use crate::ticket::document::{reader::ParsableXmlDocument, PrintTicketDocument};
+
+        let ticket = PrintTicketDocument::parse_from_bytes(base.get_xml()).unwrap();
+        let expected = PrintTicketDocument::parse_from_bytes(defaults.get_xml()).unwrap();
+        let features = |doc: PrintTicketDocument| {
+            doc.features
+                .into_iter()
+                .map(|f| f.name)
+                .collect::<std::collections::HashSet<_>>()
+        };
+        let expected = features(expected);
+        assert!(!expected.is_empty());
+        assert_eq!(features(ticket), expected);
     }
 }

@@ -56,8 +56,8 @@ pub struct DevMode(Vec<u8>);
 /// two version words.
 const DM_SIZE_AT: usize = 68;
 const DM_EXTRA_AT: usize = 70;
-/// The smallest DEVMODEW a driver writes (Windows 95's, up to `dmICMIntent`).
-const DM_MIN: usize = 156;
+/// The smallest public part of a DEVMODEW: the members up to `dmFields`.
+const DM_MIN: usize = 76;
 /// Larger blobs are not driver settings.
 const DM_MAX: usize = 1 << 20;
 
@@ -83,29 +83,63 @@ impl DevMode {
         &self.0
     }
 
+    /// The settings a spooler buffer holds at `offset` (where its `pDevMode` points, from the
+    /// buffer's start), as many bytes as their own `dmSize` and `dmDriverExtra` say. `None` when
+    /// that runs past the buffer or the settings fail [`DevMode::from_bytes`].
+    #[cfg(any(windows, test))]
+    pub(crate) fn in_buffer(buf: &[u8], offset: usize) -> Option<Self> {
+        let word = |at: usize| {
+            let at = offset.checked_add(at)?;
+            buf.get(at..at.checked_add(2)?)
+                .map(|w| usize::from(u16::from_le_bytes([w[0], w[1]])))
+        };
+        let len = word(DM_SIZE_AT)?.checked_add(word(DM_EXTRA_AT)?)?;
+        let bytes = buf.get(offset..offset.checked_add(len)?)?;
+        DevMode::from_bytes(bytes.to_vec()).ok()
+    }
+
+    /// The byte range of the public member at `at`, two bytes long, when the settings' own
+    /// `dmSize` covers it. An older DEVMODEW ends earlier, and its driver's private part starts
+    /// where the later members would be.
+    #[cfg(any(windows, test))]
+    fn public_word(&self, at: usize) -> Option<std::ops::Range<usize>> {
+        let size = self
+            .0
+            .get(DM_SIZE_AT..DM_SIZE_AT + 2)
+            .map(|w| usize::from(u16::from_le_bytes([w[0], w[1]])))?;
+        (at + 2 <= size.min(self.0.len())).then_some(at..at + 2)
+    }
+
     /// The application emits every copy as a page. Disable driver copies/collation too,
-    /// preserving the driver's private settings and all other public fields.
+    /// preserving the driver's private settings and all other public fields. A member the
+    /// settings are too old to have loses its `dmFields` flag instead.
     #[cfg(any(windows, test))]
     pub(crate) fn for_manual_copies(&self) -> Result<Self> {
-        let mut bytes = self.0.clone();
         let invalid = || PrintError::Invalid("printer settings are too short".into());
-        let fields: [u8; 4] = bytes
+        let mut fields = self
+            .0
             .get(72..76)
-            .and_then(|b| b.try_into().ok())
+            .and_then(|b| <[u8; 4]>::try_from(b).ok())
+            .map(u32::from_le_bytes)
             .ok_or_else(invalid)?;
-        let fields = u32::from_le_bytes(fields) | 0x100 | 0x8000; // DM_COPIES | DM_COLLATE
+        let mut bytes = self.0.clone();
+        // DM_COPIES with dmCopies 1, DM_COLLATE with dmCollate DMCOLLATE_FALSE.
+        for (flag, at, value) in [(0x100u32, 86, 1i16), (0x8000, 100, 0)] {
+            match self.public_word(at) {
+                Some(range) => {
+                    fields |= flag;
+                    bytes
+                        .get_mut(range)
+                        .ok_or_else(invalid)?
+                        .copy_from_slice(&value.to_le_bytes());
+                }
+                None => fields &= !flag,
+            }
+        }
         bytes
             .get_mut(72..76)
             .ok_or_else(invalid)?
             .copy_from_slice(&fields.to_le_bytes());
-        bytes
-            .get_mut(86..88)
-            .ok_or_else(invalid)?
-            .copy_from_slice(&1i16.to_le_bytes());
-        bytes
-            .get_mut(100..102)
-            .ok_or_else(invalid)?
-            .copy_from_slice(&0i16.to_le_bytes());
         Ok(Self(bytes))
     }
 
@@ -117,11 +151,13 @@ impl DevMode {
             .and_then(|b| <[u8; 4]>::try_from(b).ok())
             .map(u32::from_le_bytes);
         // dmFields identifies valid fields. A driver without hardware copies/collation may
-        // clear their flags and return unspecified values; those cannot multiply our pages.
-        fields.is_some_and(|f| {
-            (f & 0x100 == 0 || self.0.get(86..88) == Some(1i16.to_le_bytes().as_slice()))
-                && (f & 0x8000 == 0 || self.0.get(100..102) == Some(0i16.to_le_bytes().as_slice()))
-        })
+        // clear their flags and return unspecified values; those cannot multiply our pages,
+        // and neither can a member past `dmSize`, which these settings do not have.
+        let is = |at: usize, value: i16| {
+            self.public_word(at)
+                .is_none_or(|r| self.0.get(r) == Some(value.to_le_bytes().as_slice()))
+        };
+        fields.is_some_and(|f| (f & 0x100 == 0 || is(86, 1)) && (f & 0x8000 == 0 || is(100, 0)))
     }
 
     /// Hex, for JSON parameters and remembered print settings.
@@ -290,6 +326,22 @@ pub fn default_settings(printer: &str) -> Result<DevMode> {
     }
 }
 
+/// The signed-in user's own settings for `printer`: what they saved in its Printing Preferences
+/// (GetPrinter level 9), settled by the driver, else the printer's defaults. Programs such as
+/// Acrobat print with these; the printer's Printing Defaults can hold another stock, darkness
+/// or cutter setting. Level 9 is only served to an interactive session.
+pub fn user_settings(printer: &str) -> Result<DevMode> {
+    #[cfg(windows)]
+    {
+        windows::user_settings(printer)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = printer;
+        Err(PrintError::Unsupported)
+    }
+}
+
 /// Shows the driver's Print Settings dialog (modal; `parent` is a window handle). `None` when
 /// the user cancels.
 pub fn settings_dialog(
@@ -323,23 +375,48 @@ pub fn page(printer: &str, settings: Option<&DevMode>) -> Result<Page> {
 
 /// Prints `image` into `rect` (points, origin top-left of the sheet), `job.copies` pages.
 pub fn print(job: &Job<'_>, image: &RgbImage<'_>, rect: (f64, f64, f64, f64)) -> Result<Printed> {
-    let row = (image.width as usize)
-        .checked_mul(3)
-        .ok_or_else(|| PrintError::Invalid("image too large".into()))?;
-    if image.width == 0
-        || image.height == 0
-        || row.checked_mul(image.height as usize) != Some(image.data.len())
-    {
+    print_pages(job, &[(image, rect)])
+}
+
+/// One page of a [`print_pages`] job: the picture and where it goes on the sheet (points, origin
+/// top-left: x, y, width, height).
+pub type PagePicture<'a, 'b> = (&'a RgbImage<'b>, (f64, f64, f64, f64));
+
+/// The most pages one [`print_pages`] job takes.
+pub const MAX_PAGES: usize = 10_000;
+
+/// Prints each `(image, rect)` as one page of a single job (rect in points, origin top-left of the
+/// sheet), the whole set `job.copies` times. When the job prints more than one copy, each page's
+/// image is converted for the printer once and reused for every copy, up to 256 MiB of converted
+/// pages; pages past that are converted again for each copy. An image whose pixels are exactly the device pixels
+/// of its rect (rendered at the printer's resolution) is copied pixel for pixel; a scaled one is
+/// resampled with halftoning. Copying matters on thermal label printers: their drivers dither
+/// any grey, and resampling a black-and-white picture makes greys at every edge.
+pub fn print_pages(job: &Job<'_>, pages: &[PagePicture<'_, '_>]) -> Result<Printed> {
+    if pages.is_empty() || pages.len() > MAX_PAGES {
         return Err(PrintError::Invalid("nothing to print".into()));
     }
-    if ![rect.0, rect.1, rect.2, rect.3]
-        .iter()
-        .all(|v| v.is_finite())
-        || !(rect.2 > 0.0 && rect.3 > 0.0)
-    {
-        return Err(PrintError::Invalid("the print size is empty".into()));
+    let mut total = 0usize;
+    for (image, rect) in pages {
+        let row = (image.width as usize)
+            .checked_mul(3)
+            .ok_or_else(|| PrintError::Invalid("image too large".into()))?;
+        if image.width == 0
+            || image.height == 0
+            || row.checked_mul(image.height as usize) != Some(image.data.len())
+        {
+            return Err(PrintError::Invalid("nothing to print".into()));
+        }
+        if ![rect.0, rect.1, rect.2, rect.3]
+            .iter()
+            .all(|v| v.is_finite())
+            || !(rect.2 > 0.0 && rect.3 > 0.0)
+        {
+            return Err(PrintError::Invalid("the print size is empty".into()));
+        }
+        total = total.saturating_add(image.data.len());
     }
-    if image.data.len() > 512 * 1024 * 1024
+    if total > 512 * 1024 * 1024
         || job.primitives.len() > 10_000
         || job.primitives.iter().any(|p| !p.valid())
     {
@@ -349,7 +426,7 @@ pub fn print(job: &Job<'_>, image: &RgbImage<'_>, rect: (f64, f64, f64, f64)) ->
     }
     #[cfg(windows)]
     {
-        windows::print(job, image, rect)
+        windows::print(job, pages)
     }
     #[cfg(not(windows))]
     {
@@ -457,6 +534,82 @@ pub(crate) fn postscript_wrapper(page: &Page, sheet: &PostScriptSheet<'_>) -> (S
     (head, tail)
 }
 
+/// Whether an image drawn at `device` (width, height in device pixels) needs no resampling.
+pub fn is_device_size(image: &RgbImage<'_>, device: (i32, i32)) -> bool {
+    i64::from(image.width) == i64::from(device.0) && i64::from(image.height) == i64::from(device.1)
+}
+
+/// The page indexes a job of `pages` pages prints, in order: the whole set once per copy
+/// (collated), with `copies` clamped to 1..=999.
+#[cfg(any(windows, test))]
+pub(crate) fn job_order(copies: u32, pages: usize) -> impl Iterator<Item = usize> {
+    (0..copies.clamp(1, 999)).flat_map(move |_| 0..pages)
+}
+
+/// The most bytes of converted pages a job with more than one copy keeps for its later copies.
+#[cfg(windows)]
+pub(crate) const KEPT_PAGES_MAX_BYTES: usize = 256 * 1024 * 1024;
+
+/// Each page's converted picture. A page is converted the first time the job prints it. When the
+/// job prints more than one copy, the result is kept and reused for every later copy while the
+/// kept pages' sizes add up to at most the budget; a page past it is converted again for each
+/// copy. Otherwise only the page being printed is held.
+#[cfg(any(windows, test))]
+pub(crate) struct ConvertedPages<T> {
+    slots: Vec<Option<T>>,
+    /// How many bytes the kept pages may hold: 0 for a single-copy job.
+    budget: usize,
+    kept: usize,
+    size: fn(&T) -> usize,
+    /// The page held only while it prints.
+    passing: Option<usize>,
+}
+
+#[cfg(any(windows, test))]
+impl<T> ConvertedPages<T> {
+    pub(crate) fn new(pages: usize, copies: u32, budget: usize, size: fn(&T) -> usize) -> Self {
+        Self {
+            slots: std::iter::repeat_with(|| None).take(pages).collect(),
+            budget: if copies.clamp(1, 999) > 1 { budget } else { 0 },
+            kept: 0,
+            size,
+            passing: None,
+        }
+    }
+
+    /// Page `index`'s converted picture, converting it with `convert` when it has none yet.
+    pub(crate) fn get<E>(
+        &mut self,
+        index: usize,
+        convert: impl FnOnce() -> std::result::Result<T, E>,
+    ) -> std::result::Result<&T, E> {
+        if let Some(passing) = self.passing
+            && passing != index
+        {
+            self.passing = None;
+            if let Some(slot) = self.slots.get_mut(passing) {
+                *slot = None;
+            }
+        }
+        if index >= self.slots.len() {
+            self.slots.resize_with(index + 1, || None);
+        }
+        let slot = &mut self.slots[index];
+        let value = match slot.take() {
+            Some(value) => value,
+            None => {
+                let value = convert()?;
+                match self.kept.checked_add((self.size)(&value)) {
+                    Some(kept) if kept <= self.budget => self.kept = kept,
+                    _ => self.passing = Some(index),
+                }
+                value
+            }
+        };
+        Ok(slot.insert(value))
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
@@ -473,7 +626,12 @@ mod tests {
     fn devmode_checks_its_own_sizes_and_round_trips_hex() {
         let d = DevMode::from_bytes(devmode(220, 1200)).unwrap();
         assert_eq!(DevMode::from_hex(&d.to_hex()).unwrap(), d);
-        for bad in [vec![], vec![0; 40], devmode(100, 0), {
+        // An older, shorter DEVMODEW is settings as long as its public part reaches `dmFields`.
+        for short in [devmode(76, 0), devmode(76, 40), devmode(100, 0)] {
+            let d = DevMode::from_bytes(short).unwrap();
+            assert_eq!(DevMode::from_hex(&d.to_hex()).unwrap(), d);
+        }
+        for bad in [vec![], vec![0; 40], devmode(75, 0), devmode(74, 40), {
             let mut b = devmode(220, 10);
             b.pop();
             b
@@ -483,6 +641,41 @@ mod tests {
         for bad in ["", "abc", "zz", &"00".repeat(300)] {
             assert!(DevMode::from_hex(bad).is_err(), "{bad}");
         }
+    }
+
+    /// The user's settings as GetPrinter level 9 returns them: a PRINTER_INFO_9W whose
+    /// `pDevMode` points further into the same buffer.
+    #[test]
+    fn settings_are_read_from_a_spooler_buffer_only_within_it() {
+        let settings = devmode(220, 1200);
+        let mut buf = vec![0xa5u8; 8];
+        buf.extend_from_slice(&settings);
+        assert_eq!(
+            DevMode::in_buffer(&buf, 8),
+            Some(DevMode::from_bytes(settings.clone()).unwrap())
+        );
+        // A driver's private part past the end of the buffer, or an offset past it.
+        assert_eq!(DevMode::in_buffer(&buf[..buf.len() - 1], 8), None);
+        assert_eq!(DevMode::in_buffer(&buf, buf.len()), None);
+        assert_eq!(DevMode::in_buffer(&buf, usize::MAX), None);
+        // An empty buffer, and settings whose own sizes are too small to be settings.
+        assert_eq!(DevMode::in_buffer(&[], 0), None);
+        let mut short = vec![0u8; 8];
+        short.extend_from_slice(&devmode(75, 0));
+        assert_eq!(DevMode::in_buffer(&short, 8), None);
+        let mut older = vec![0u8; 8];
+        older.extend_from_slice(&devmode(76, 24));
+        assert_eq!(
+            DevMode::in_buffer(&older, 8).map(|d| d.as_bytes().len()),
+            Some(100)
+        );
+        // The largest private part a header can describe is read whole, and nothing after it.
+        let mut big = devmode(220, u16::MAX);
+        big.extend_from_slice(&[0xa5; 16]);
+        assert_eq!(
+            DevMode::in_buffer(&big, 0).map(|d| d.as_bytes().len()),
+            Some(220 + usize::from(u16::MAX))
+        );
     }
 
     #[test]
@@ -513,6 +706,190 @@ mod tests {
             !DevMode::from_bytes(ignored).unwrap().has_manual_copies(),
             "active driver fields must retain our copy policy"
         );
+    }
+
+    /// An older DEVMODEW ends before `dmCopies` or `dmCollate`; the bytes where those members
+    /// would be belong to the driver's private part.
+    #[test]
+    fn manual_copies_leave_a_short_devmode_private_part_alone() {
+        for (size, copies_in_public_part) in [(76u16, false), (88, true), (100, true)] {
+            let mut bytes = devmode(size, 32);
+            bytes[72..76].copy_from_slice(&0x8100u32.to_le_bytes());
+            if copies_in_public_part {
+                bytes[86..88].copy_from_slice(&7i16.to_le_bytes());
+            }
+            bytes[usize::from(size)..].fill(0x5a);
+            let original = DevMode::from_bytes(bytes).unwrap();
+            assert_eq!(
+                original.has_manual_copies(),
+                !copies_in_public_part,
+                "{size}: only a dmCopies in the public part can multiply pages"
+            );
+            let normalized = original.for_manual_copies().unwrap();
+            let b = normalized.as_bytes();
+            assert_eq!(
+                &b[usize::from(size)..],
+                &original.as_bytes()[usize::from(size)..],
+                "{size}: private part changed"
+            );
+            let fields = u32::from_le_bytes(b[72..76].try_into().unwrap());
+            assert_eq!(
+                fields & 0x8000,
+                0,
+                "{size}: dmCollate is not in the public part"
+            );
+            if copies_in_public_part {
+                assert_eq!(fields & 0x100, 0x100, "{size}");
+                assert_eq!(&b[86..88], &1i16.to_le_bytes(), "{size}");
+            } else {
+                assert_eq!(
+                    fields & 0x100,
+                    0,
+                    "{size}: dmCopies is not in the public part"
+                );
+            }
+            assert!(normalized.has_manual_copies(), "{size}");
+            assert_eq!(normalized.for_manual_copies().unwrap(), normalized);
+        }
+    }
+
+    #[test]
+    fn only_a_picture_at_the_device_pixels_counts_as_device_size() {
+        let data = vec![255u8; 4 * 2 * 3];
+        let image = RgbImage {
+            width: 4,
+            height: 2,
+            data: &data,
+        };
+        assert!(is_device_size(&image, (4, 2)));
+        assert!(
+            !is_device_size(&image, (4, 3))
+                && !is_device_size(&image, (8, 4))
+                && !is_device_size(&image, (-4, 2))
+        );
+    }
+
+    #[test]
+    fn a_multi_page_job_checks_every_page() {
+        let job = Job {
+            printer: "none",
+            settings: None,
+            title: "t",
+            output_file: None,
+            copies: 1,
+            color_policy: ColorPolicy::Unmanaged,
+            primitives: &[],
+        };
+        let good = vec![0u8; 2 * 2 * 3];
+        let bad = vec![0u8; 5];
+        let ok = RgbImage {
+            width: 2,
+            height: 2,
+            data: &good,
+        };
+        let broken = RgbImage {
+            width: 2,
+            height: 2,
+            data: &bad,
+        };
+        let rect = (0.0, 0.0, 72.0, 72.0);
+        assert!(matches!(
+            print_pages(&job, &[]),
+            Err(PrintError::Invalid(_))
+        ));
+        assert!(matches!(
+            print_pages(&job, &[(&ok, rect), (&broken, rect)]),
+            Err(PrintError::Invalid(_))
+        ));
+        assert!(matches!(
+            print_pages(&job, &[(&ok, (0.0, 0.0, 0.0, 72.0))]),
+            Err(PrintError::Invalid(_))
+        ));
+    }
+
+    /// Walks a job the way the Windows transport does, converting each page through
+    /// [`ConvertedPages`], and returns the pages printed in order and the conversions made.
+    fn run_job(copies: u32, pages: usize, budget: usize) -> (Vec<(usize, usize)>, Vec<usize>) {
+        // Each converted page counts 100 bytes.
+        let mut converted = ConvertedPages::new(pages, copies, budget, |_| 100);
+        let mut conversions = Vec::new();
+        let mut printed = Vec::new();
+        for index in job_order(copies, pages) {
+            let picture = converted
+                .get(index, || {
+                    conversions.push(index);
+                    Ok::<_, PrintError>(index * 10)
+                })
+                .unwrap();
+            printed.push((index, *picture));
+        }
+        (printed, conversions)
+    }
+
+    #[test]
+    fn a_job_converts_each_page_once_and_reuses_it_for_every_copy() {
+        let (printed, conversions) = run_job(3, 2, 1000);
+        assert_eq!(
+            conversions,
+            [0, 1],
+            "each page converted once for three copies"
+        );
+        assert_eq!(
+            printed,
+            [(0, 0), (1, 10), (0, 0), (1, 10), (0, 0), (1, 10)],
+            "every copy prints the whole set, in order, with the same pictures"
+        );
+        let (printed, conversions) = run_job(1, 3, 1000);
+        assert_eq!(conversions, [0, 1, 2]);
+        assert_eq!(printed, [(0, 0), (1, 10), (2, 20)]);
+        // 0 copies prints one; more than 999 prints 999, each page still converted once.
+        assert_eq!(run_job(0, 2, 1000).0.len(), 2);
+        let (printed, conversions) = run_job(5000, 2, 1000);
+        assert_eq!((printed.len(), conversions.len()), (1998, 2));
+    }
+
+    #[test]
+    fn pages_past_the_budget_are_converted_again_for_each_copy() {
+        // Room for two of three pages: the third is converted for each copy, and prints the same.
+        let (printed, conversions) = run_job(3, 3, 250);
+        assert_eq!(conversions, [0, 1, 2, 2, 2]);
+        assert_eq!(
+            printed,
+            [0, 10, 20, 0, 10, 20, 0, 10, 20]
+                .into_iter()
+                .enumerate()
+                .map(|(i, p)| (i % 3, p))
+                .collect::<Vec<_>>()
+        );
+        // A one-page job over the budget keeps its page while it prints copy after copy.
+        assert_eq!(run_job(4, 1, 50).1, [0]);
+    }
+
+    #[test]
+    fn a_single_copy_job_keeps_only_the_page_it_is_printing() {
+        let mut converted = ConvertedPages::new(3, 1, usize::MAX, |_| 1);
+        for index in 0..3 {
+            converted.get(index, || Ok::<_, PrintError>(index)).unwrap();
+            let held = converted.slots.iter().filter(|s| s.is_some()).count();
+            assert_eq!(held, 1, "page {index}");
+        }
+        let mut converted = ConvertedPages::new(3, 2, usize::MAX, |_| 1);
+        for index in 0..3 {
+            converted.get(index, || Ok::<_, PrintError>(index)).unwrap();
+        }
+        assert!(converted.slots.iter().all(Option::is_some));
+    }
+
+    #[test]
+    fn a_failed_conversion_is_returned_and_tried_again_on_the_next_copy() {
+        let mut converted = ConvertedPages::new(1, 2, usize::MAX, |_| 1);
+        assert!(
+            converted
+                .get(0, || Err::<u32, _>(PrintError::Invalid("x".into())))
+                .is_err()
+        );
+        assert_eq!(converted.get(0, || Ok::<_, PrintError>(7)), Ok(&7));
+        assert_eq!(converted.get(0, || Ok::<_, PrintError>(8)), Ok(&7));
     }
 
     #[test]

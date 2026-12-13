@@ -28,7 +28,7 @@ where
                 m_FileLen: inner
                     .seek(SeekFrom::End(0))?
                     .try_into()
-                    .map_err(|x| io::Error::new(io::ErrorKind::Other, x))?,
+                    .map_err(io::Error::other)?,
                 m_GetBlock: Some(Self::get_block),
                 m_Param: inner as *mut T as *mut c_void,
             },

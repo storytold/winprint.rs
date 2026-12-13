@@ -1,4 +1,5 @@
 pub(crate) mod com;
+#[cfg(feature = "pdfium")]
 pub(crate) mod emf;
 #[cfg(feature = "pdfium")]
 pub(crate) mod pdfium;
