@@ -386,7 +386,9 @@ pub type PagePicture<'a, 'b> = (&'a RgbImage<'b>, (f64, f64, f64, f64));
 pub const MAX_PAGES: usize = 10_000;
 
 /// Prints each `(image, rect)` as one page of a single job (rect in points, origin top-left of the
-/// sheet), the whole set `job.copies` times. An image whose pixels are exactly the device pixels
+/// sheet), the whole set `job.copies` times. When the job prints more than one copy, each page's
+/// image is converted for the printer once and reused for every copy, up to 256 MiB of converted
+/// pages; pages past that are converted again for each copy. An image whose pixels are exactly the device pixels
 /// of its rect (rendered at the printer's resolution) is copied pixel for pixel; a scaled one is
 /// resampled with halftoning. Copying matters on thermal label printers: their drivers dither
 /// any grey, and resampling a black-and-white picture makes greys at every edge.
@@ -436,6 +438,77 @@ pub fn print_pages(job: &Job<'_>, pages: &[PagePicture<'_, '_>]) -> Result<Print
 /// Whether an image drawn at `device` (width, height in device pixels) needs no resampling.
 pub fn is_device_size(image: &RgbImage<'_>, device: (i32, i32)) -> bool {
     i64::from(image.width) == i64::from(device.0) && i64::from(image.height) == i64::from(device.1)
+}
+
+/// The page indexes a job of `pages` pages prints, in order: the whole set once per copy
+/// (collated), with `copies` clamped to 1..=999.
+#[cfg(any(windows, test))]
+pub(crate) fn job_order(copies: u32, pages: usize) -> impl Iterator<Item = usize> {
+    (0..copies.clamp(1, 999)).flat_map(move |_| 0..pages)
+}
+
+/// The most bytes of converted pages a job with more than one copy keeps for its later copies.
+#[cfg(windows)]
+pub(crate) const KEPT_PAGES_MAX_BYTES: usize = 256 * 1024 * 1024;
+
+/// Each page's converted picture. A page is converted the first time the job prints it. When the
+/// job prints more than one copy, the result is kept and reused for every later copy while the
+/// kept pages' sizes add up to at most the budget; a page past it is converted again for each
+/// copy. Otherwise only the page being printed is held.
+#[cfg(any(windows, test))]
+pub(crate) struct ConvertedPages<T> {
+    slots: Vec<Option<T>>,
+    /// How many bytes the kept pages may hold: 0 for a single-copy job.
+    budget: usize,
+    kept: usize,
+    size: fn(&T) -> usize,
+    /// The page held only while it prints.
+    passing: Option<usize>,
+}
+
+#[cfg(any(windows, test))]
+impl<T> ConvertedPages<T> {
+    pub(crate) fn new(pages: usize, copies: u32, budget: usize, size: fn(&T) -> usize) -> Self {
+        Self {
+            slots: std::iter::repeat_with(|| None).take(pages).collect(),
+            budget: if copies.clamp(1, 999) > 1 { budget } else { 0 },
+            kept: 0,
+            size,
+            passing: None,
+        }
+    }
+
+    /// Page `index`'s converted picture, converting it with `convert` when it has none yet.
+    pub(crate) fn get<E>(
+        &mut self,
+        index: usize,
+        convert: impl FnOnce() -> std::result::Result<T, E>,
+    ) -> std::result::Result<&T, E> {
+        if let Some(passing) = self.passing
+            && passing != index
+        {
+            self.passing = None;
+            if let Some(slot) = self.slots.get_mut(passing) {
+                *slot = None;
+            }
+        }
+        if index >= self.slots.len() {
+            self.slots.resize_with(index + 1, || None);
+        }
+        let slot = &mut self.slots[index];
+        let value = match slot.take() {
+            Some(value) => value,
+            None => {
+                let value = convert()?;
+                match self.kept.checked_add((self.size)(&value)) {
+                    Some(kept) if kept <= self.budget => self.kept = kept,
+                    _ => self.passing = Some(index),
+                }
+                value
+            }
+        };
+        Ok(slot.insert(value))
+    }
 }
 
 #[cfg(test)]
@@ -633,6 +706,91 @@ mod tests {
             print_pages(&job, &[(&ok, (0.0, 0.0, 0.0, 72.0))]),
             Err(PrintError::Invalid(_))
         ));
+    }
+
+    /// Walks a job the way the Windows transport does, converting each page through
+    /// [`ConvertedPages`], and returns the pages printed in order and the conversions made.
+    fn run_job(copies: u32, pages: usize, budget: usize) -> (Vec<(usize, usize)>, Vec<usize>) {
+        // Each converted page counts 100 bytes.
+        let mut converted = ConvertedPages::new(pages, copies, budget, |_| 100);
+        let mut conversions = Vec::new();
+        let mut printed = Vec::new();
+        for index in job_order(copies, pages) {
+            let picture = converted
+                .get(index, || {
+                    conversions.push(index);
+                    Ok::<_, PrintError>(index * 10)
+                })
+                .unwrap();
+            printed.push((index, *picture));
+        }
+        (printed, conversions)
+    }
+
+    #[test]
+    fn a_job_converts_each_page_once_and_reuses_it_for_every_copy() {
+        let (printed, conversions) = run_job(3, 2, 1000);
+        assert_eq!(
+            conversions,
+            [0, 1],
+            "each page converted once for three copies"
+        );
+        assert_eq!(
+            printed,
+            [(0, 0), (1, 10), (0, 0), (1, 10), (0, 0), (1, 10)],
+            "every copy prints the whole set, in order, with the same pictures"
+        );
+        let (printed, conversions) = run_job(1, 3, 1000);
+        assert_eq!(conversions, [0, 1, 2]);
+        assert_eq!(printed, [(0, 0), (1, 10), (2, 20)]);
+        // 0 copies prints one; more than 999 prints 999, each page still converted once.
+        assert_eq!(run_job(0, 2, 1000).0.len(), 2);
+        let (printed, conversions) = run_job(5000, 2, 1000);
+        assert_eq!((printed.len(), conversions.len()), (1998, 2));
+    }
+
+    #[test]
+    fn pages_past_the_budget_are_converted_again_for_each_copy() {
+        // Room for two of three pages: the third is converted for each copy, and prints the same.
+        let (printed, conversions) = run_job(3, 3, 250);
+        assert_eq!(conversions, [0, 1, 2, 2, 2]);
+        assert_eq!(
+            printed,
+            [0, 10, 20, 0, 10, 20, 0, 10, 20]
+                .into_iter()
+                .enumerate()
+                .map(|(i, p)| (i % 3, p))
+                .collect::<Vec<_>>()
+        );
+        // A one-page job over the budget keeps its page while it prints copy after copy.
+        assert_eq!(run_job(4, 1, 50).1, [0]);
+    }
+
+    #[test]
+    fn a_single_copy_job_keeps_only_the_page_it_is_printing() {
+        let mut converted = ConvertedPages::new(3, 1, usize::MAX, |_| 1);
+        for index in 0..3 {
+            converted.get(index, || Ok::<_, PrintError>(index)).unwrap();
+            let held = converted.slots.iter().filter(|s| s.is_some()).count();
+            assert_eq!(held, 1, "page {index}");
+        }
+        let mut converted = ConvertedPages::new(3, 2, usize::MAX, |_| 1);
+        for index in 0..3 {
+            converted.get(index, || Ok::<_, PrintError>(index)).unwrap();
+        }
+        assert!(converted.slots.iter().all(Option::is_some));
+    }
+
+    #[test]
+    fn a_failed_conversion_is_returned_and_tried_again_on_the_next_copy() {
+        let mut converted = ConvertedPages::new(1, 2, usize::MAX, |_| 1);
+        assert!(
+            converted
+                .get(0, || Err::<u32, _>(PrintError::Invalid("x".into())))
+                .is_err()
+        );
+        assert_eq!(converted.get(0, || Ok::<_, PrintError>(7)), Ok(&7));
+        assert_eq!(converted.get(0, || Ok::<_, PrintError>(8)), Ok(&7));
     }
 
     #[test]
