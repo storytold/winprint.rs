@@ -513,10 +513,19 @@ pub fn print(job: &Job<'_>, pages: &[crate::PagePicture<'_, '_>]) -> Result<Prin
         unsafe { AbortDoc(dc.0) };
         e
     };
-    for (image, rect) in (0..job.copies.clamp(1, 999)).flat_map(|_| pages.iter()) {
+    let mut converted = crate::ConvertedPages::new(
+        pages.len(),
+        job.copies,
+        crate::KEPT_PAGES_MAX_BYTES,
+        |(_, bits): &(BITMAPINFO, Vec<u8>)| bits.len(),
+    );
+    for index in crate::job_order(job.copies, pages.len()) {
+        let Some((image, rect)) = pages.get(index) else {
+            continue;
+        };
         let (x, y, w, h) = crate::device_rect(&page, *rect);
         last = (x, y, w, h);
-        let (bmi, bits) = match dib(image) {
+        let (bmi, bits) = match converted.get(index, || dib(image)) {
             Ok(d) => d,
             Err(error) => {
                 // SAFETY: the job was started on this DC.
@@ -561,7 +570,7 @@ pub fn print(job: &Job<'_>, pages: &[crate::PagePicture<'_, '_>]) -> Result<Prin
                 image.width as i32,
                 image.height as i32,
                 bits.as_ptr().cast(),
-                &bmi,
+                bmi,
                 DIB_RGB_COLORS,
                 SRCCOPY,
             )
