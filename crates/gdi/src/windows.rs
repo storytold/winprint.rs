@@ -29,11 +29,6 @@ use crate::{
 };
 
 const IDOK: i32 = 1;
-/// `ExtEscape` codes (wingdi.h).
-const QUERYESCSUPPORT: i32 = 8;
-const POSTSCRIPT_PASSTHROUGH: i32 = 4115;
-/// The escape's data starts with a 16-bit byte count, so PostScript goes in chunks.
-const PASSTHROUGH_CHUNK: usize = 32 * 1024;
 const IDCANCEL: i32 = 2;
 /// Wide strings read from the system stop here at the latest.
 const MAX_WCHARS: usize = 32 * 1024;
@@ -348,36 +343,68 @@ impl Dc {
     }
 }
 
-impl Dc {
-    fn escape_supported(&self, escape: i32) -> bool {
-        let code = escape.to_le_bytes();
-        // SAFETY: a valid DC; QUERYESCSUPPORT reads the 4-byte escape code and writes nothing.
-        unsafe { ExtEscape(self.0, QUERYESCSUPPORT, 4, code.as_ptr(), 0, null_mut()) > 0 }
+impl crate::EscapeDevice for Dc {
+    fn escape(&mut self, code: i32, input: &[u8]) -> i32 {
+        let Ok(len) = i32::try_from(input.len()) else {
+            return -1;
+        };
+        // SAFETY: a valid DC; `input` is `len` bytes alive for the call, and no output buffer is
+        // given, so the driver writes nothing back.
+        unsafe { ExtEscape(self.0, code, len, input.as_ptr(), 0, null_mut()) }
     }
 
-    fn pass_through(&self, data: &[u8]) -> Result<()> {
-        let mut buffer = Vec::with_capacity(PASSTHROUGH_CHUNK + 2);
-        for chunk in data.chunks(PASSTHROUGH_CHUNK) {
-            buffer.clear();
-            buffer.extend_from_slice(&(chunk.len() as u16).to_le_bytes());
-            buffer.extend_from_slice(chunk);
-            // SAFETY: a valid DC inside a page; `buffer` is the count word and that many bytes,
-            // alive for the call; the escape writes nothing back.
-            let sent = unsafe {
-                ExtEscape(
-                    self.0,
-                    POSTSCRIPT_PASSTHROUGH,
-                    buffer.len() as i32,
-                    buffer.as_ptr(),
-                    0,
-                    null_mut(),
-                )
-            };
-            if sent <= 0 {
-                return Err(last_error("sending PostScript to the printer"));
-            }
+    fn page(&self) -> Result<Page> {
+        Dc::page(self)
+    }
+
+    fn start_doc(&mut self, title: &str, output_file: Option<&str>) -> Result<()> {
+        let title = wide(title)?;
+        let output = output_file.map(wide).transpose()?;
+        let info = DOCINFOW {
+            cbSize: std::mem::size_of::<DOCINFOW>() as i32,
+            lpszDocName: title.as_ptr(),
+            lpszOutput: output.as_ref().map_or(null(), |o| o.as_ptr()),
+            lpszDatatype: null(),
+            fwType: 0,
+        };
+        // SAFETY: `info` and the strings it points to live for the call.
+        if unsafe { StartDocW(self.0, &info) } <= 0 {
+            return Err(last_error("starting the print job"));
         }
         Ok(())
+    }
+
+    fn start_page(&mut self) -> Result<()> {
+        // SAFETY: inside a started document on a valid DC.
+        if unsafe { StartPage(self.0) } <= 0 {
+            return Err(last_error("starting a page"));
+        }
+        Ok(())
+    }
+
+    fn end_page(&mut self) -> Result<()> {
+        // SAFETY: closes the page started on this DC.
+        if unsafe { EndPage(self.0) } <= 0 {
+            return Err(last_error("finishing a page"));
+        }
+        Ok(())
+    }
+
+    fn end_doc(&mut self) -> Result<()> {
+        // SAFETY: closes the document started on this DC.
+        if unsafe { EndDoc(self.0) } <= 0 {
+            return Err(last_error("finishing the print job"));
+        }
+        Ok(())
+    }
+
+    fn abort_doc(&mut self) {
+        // SAFETY: the job was started on this DC.
+        unsafe { AbortDoc(self.0) };
+    }
+
+    fn escape_error(&self, what: &str) -> PrintError {
+        last_error(what)
     }
 }
 
@@ -639,7 +666,11 @@ pub fn print(job: &Job<'_>, pages: &[crate::PagePicture<'_, '_>]) -> Result<Prin
 }
 
 pub fn postscript_passthrough(printer: &str, settings: Option<&DevMode>) -> Result<bool> {
-    Ok(Dc::create(printer, settings, false)?.escape_supported(POSTSCRIPT_PASSTHROUGH))
+    let mut dc = Dc::create(printer, settings, false)?;
+    Ok(crate::escape_supported(
+        &mut dc,
+        crate::POSTSCRIPT_PASSTHROUGH,
+    ))
 }
 
 pub fn print_postscript(
@@ -647,52 +678,8 @@ pub fn print_postscript(
     sheets: &[PostScriptSheet<'_>],
     progress: &mut dyn FnMut(usize),
 ) -> Result<()> {
-    let dc = Dc::create(job.printer, job.settings, false)?;
-    if !dc.escape_supported(POSTSCRIPT_PASSTHROUGH) {
-        return Err(PrintError::Invalid(format!(
-            "the driver of “{}” does not take PostScript",
-            job.printer
-        )));
-    }
-    let page = dc.page()?;
-    let title = wide(job.title)?;
-    let output = job.output_file.map(wide).transpose()?;
-    let info = DOCINFOW {
-        cbSize: std::mem::size_of::<DOCINFOW>() as i32,
-        lpszDocName: title.as_ptr(),
-        lpszOutput: output.as_ref().map_or(null(), |o| o.as_ptr()),
-        lpszDatatype: null(),
-        fwType: 0,
-    };
-    // SAFETY: `info` and the strings it points to live until EndDoc/AbortDoc below.
-    if unsafe { StartDocW(dc.0, &info) } <= 0 {
-        return Err(last_error("starting the print job"));
-    }
-    let abort = |error: PrintError| {
-        // SAFETY: the job was started on this DC.
-        unsafe { AbortDoc(dc.0) };
-        error
-    };
-    for (i, sheet) in sheets.iter().enumerate() {
-        // SAFETY: inside a started document on a valid DC.
-        if unsafe { StartPage(dc.0) } <= 0 {
-            return Err(abort(last_error("starting a page")));
-        }
-        let (head, tail) = crate::postscript_wrapper(&page, sheet);
-        for part in [head.as_bytes(), sheet.eps, tail.as_bytes()] {
-            dc.pass_through(part).map_err(abort)?;
-        }
-        // SAFETY: closes the page started above.
-        if unsafe { EndPage(dc.0) } <= 0 {
-            return Err(abort(last_error("finishing a page")));
-        }
-        progress(i + 1);
-    }
-    // SAFETY: closes the document started above.
-    if unsafe { EndDoc(dc.0) } <= 0 {
-        return Err(last_error("finishing the print job"));
-    }
-    Ok(())
+    let mut dc = Dc::create(job.printer, job.settings, false)?;
+    crate::send_postscript(&mut dc, job, sheets, progress)
 }
 
 #[cfg(test)]

@@ -438,14 +438,22 @@ pub fn print_pages(job: &Job<'_>, pages: &[PagePicture<'_, '_>]) -> Result<Print
 /// One sheet for [`print_postscript`].
 #[derive(Clone, Copy, Debug)]
 pub struct PostScriptSheet<'a> {
-    /// The sheet as Encapsulated PostScript in points from its own lower-left corner, as
-    /// Ghostscript's `eps2write` writes it. `showpage` in it is ignored.
+    /// The sheet as one Encapsulated PostScript file in points from its own lower-left corner,
+    /// as Ghostscript's `eps2write` writes it: plain text starting with a `%!PS-Adobe-… EPSF-…`
+    /// line and a `%%BoundingBox` (not a DOS EPS with a binary preview header), at most
+    /// [`MAX_EPS_BYTES`]. `showpage` in it is ignored.
     pub eps: &'a [u8],
     /// The sheet's width and height in points.
     pub size: (f64, f64),
     /// Where it is drawn: (x, y, width, height) in points from the paper's top-left corner.
     pub rect: (f64, f64, f64, f64),
 }
+
+/// The most bytes one [`PostScriptSheet`]'s EPS may have.
+pub const MAX_EPS_BYTES: usize = 256 * 1024 * 1024;
+
+/// The most bytes of EPS one [`print_postscript`] job may have, all sheets together.
+pub const MAX_POSTSCRIPT_JOB_BYTES: usize = 1024 * 1024 * 1024;
 
 /// A PostScript job. The driver applies `settings` as they are (paper, orientation, copies,
 /// collation, two-sided, finishing): it makes the copies, so a two-sided job's copies each start
@@ -477,12 +485,16 @@ pub fn postscript_passthrough(printer: &str, settings: Option<&DevMode>) -> Resu
 /// Prints each sheet's EPS, one page per sheet, through a PostScript driver: the document's
 /// colours (CMYK, spot colours, overprint) reach the printer as they are, where a GDI or XPS
 /// page would be RGB. `progress` hears each sheet once the driver has taken it.
+///
+/// The EPS is passed to the driver as it is, so it must come from a source the caller trusts to
+/// print; this only checks that each sheet is one EPS file with a bounding box and within
+/// [`MAX_EPS_BYTES`], and the whole job within [`MAX_POSTSCRIPT_JOB_BYTES`] and [`MAX_PAGES`].
 pub fn print_postscript(
     job: &PostScriptJob<'_>,
     sheets: &[PostScriptSheet<'_>],
     progress: &mut dyn FnMut(usize),
 ) -> Result<()> {
-    if sheets.is_empty() {
+    if sheets.is_empty() || sheets.len() > MAX_PAGES {
         return Err(PrintError::Invalid("nothing to print".into()));
     }
     let finite = |v: &[f64]| v.iter().all(|v| v.is_finite());
@@ -493,6 +505,16 @@ pub fn print_postscript(
     }) {
         return Err(PrintError::Invalid(
             "a sheet is empty or has no size".into(),
+        ));
+    }
+    let mut total = 0usize;
+    for sheet in sheets {
+        check_eps(sheet.eps)?;
+        total = total.saturating_add(sheet.eps.len());
+    }
+    if total > MAX_POSTSCRIPT_JOB_BYTES {
+        return Err(PrintError::Invalid(
+            "the PostScript job is larger than supported".into(),
         ));
     }
     #[cfg(windows)]
@@ -506,12 +528,156 @@ pub fn print_postscript(
     }
 }
 
+/// Checks that `eps` is one plain EPS file of at most [`MAX_EPS_BYTES`]: an `EPSF` header line,
+/// a well-formed `%%BoundingBox` (in the header, or at the end when the header says `(atend)`),
+/// and no second PostScript file after it except inside `%%BeginDocument`/`%%EndDocument`.
+pub(crate) fn check_eps(eps: &[u8]) -> Result<()> {
+    let invalid = |why: &str| Err(PrintError::Invalid(format!("a sheet's EPS {why}")));
+    if eps.len() > MAX_EPS_BYTES {
+        return invalid("is larger than supported");
+    }
+    let mut lines = eps
+        .split(|&b| b == b'\n' || b == b'\r')
+        .filter(|l| !l.is_empty());
+    let first = lines.next().unwrap_or_default();
+    if !(first.starts_with(b"%!PS-Adobe-") && first.windows(6).any(|w| w == b" EPSF-")) {
+        return invalid("does not start with an EPSF header line");
+    }
+    let mut bbox: Option<&[u8]> = None;
+    let mut in_header = true;
+    let mut depth = 0usize;
+    for line in lines {
+        if in_header {
+            if !line.starts_with(b"%") || line.starts_with(b"%%EndComments") {
+                in_header = false;
+            } else if bbox.is_none()
+                && let Some(value) = line.strip_prefix(b"%%BoundingBox:")
+            {
+                bbox = Some(value);
+            }
+        }
+        if line.starts_with(b"%%BeginDocument") {
+            depth += 1;
+        } else if line.starts_with(b"%%EndDocument") {
+            depth = depth.saturating_sub(1);
+        } else if depth == 0 && line.starts_with(b"%!") {
+            return invalid("holds more than one PostScript file");
+        } else if !in_header
+            && depth == 0
+            && bbox.is_some_and(|b| b.trim_ascii() == b"(atend)")
+            && let Some(value) = line.strip_prefix(b"%%BoundingBox:")
+        {
+            bbox = Some(value);
+        }
+    }
+    let numbers: Vec<f64> = bbox
+        .and_then(|b| std::str::from_utf8(b).ok())
+        .map(|b| b.split_ascii_whitespace().map(str::parse).collect())
+        .and_then(|n: std::result::Result<Vec<f64>, _>| n.ok())
+        .unwrap_or_default();
+    match numbers[..] {
+        [llx, lly, urx, ury] if finite_box(llx, lly, urx, ury) => Ok(()),
+        _ => invalid("has no bounding box"),
+    }
+}
+
+fn finite_box(llx: f64, lly: f64, urx: f64, ury: f64) -> bool {
+    [llx, lly, urx, ury].iter().all(|v| v.is_finite()) && urx > llx && ury > lly
+}
+
+/// The `ExtEscape` codes (wingdi.h) [`send_postscript`] uses.
+#[cfg(any(windows, test))]
+pub(crate) const QUERYESCSUPPORT: i32 = 8;
+#[cfg(any(windows, test))]
+pub(crate) const POSTSCRIPT_PASSTHROUGH: i32 = 4115;
+/// The most PostScript bytes one `POSTSCRIPT_PASSTHROUGH` escape carries: its data starts with a
+/// 16-bit byte count, so longer PostScript goes in chunks.
+#[cfg(any(windows, test))]
+pub(crate) const PASSTHROUGH_CHUNK: usize = 32 * 1024;
+
+/// What [`send_postscript`] needs from a printer device context. The Win32 module implements it
+/// on a real DC; the tests implement it with a fake driver.
+#[cfg(any(windows, test))]
+pub(crate) trait EscapeDevice {
+    /// `ExtEscape` with no output buffer: the driver's result, > 0 for success.
+    fn escape(&mut self, code: i32, input: &[u8]) -> i32;
+    /// The page geometry of the DC.
+    fn page(&self) -> Result<Page>;
+    fn start_doc(&mut self, title: &str, output_file: Option<&str>) -> Result<()>;
+    fn start_page(&mut self) -> Result<()>;
+    fn end_page(&mut self) -> Result<()>;
+    fn end_doc(&mut self) -> Result<()>;
+    fn abort_doc(&mut self);
+    /// The error for a failed escape, with the system's reason when it has one.
+    fn escape_error(&self, what: &str) -> PrintError;
+}
+
+/// Whether the driver supports the escape `code` (`QUERYESCSUPPORT`).
+#[cfg(any(windows, test))]
+pub(crate) fn escape_supported(dc: &mut dyn EscapeDevice, code: i32) -> bool {
+    dc.escape(QUERYESCSUPPORT, &code.to_le_bytes()) > 0
+}
+
+/// Sends `data` with `POSTSCRIPT_PASSTHROUGH` escapes of at most [`PASSTHROUGH_CHUNK`] bytes,
+/// each led by its 16-bit little-endian byte count.
+#[cfg(any(windows, test))]
+pub(crate) fn pass_through(dc: &mut dyn EscapeDevice, data: &[u8]) -> Result<()> {
+    let mut buffer = Vec::with_capacity(PASSTHROUGH_CHUNK + 2);
+    for chunk in data.chunks(PASSTHROUGH_CHUNK) {
+        let count = u16::try_from(chunk.len())
+            .map_err(|_| PrintError::Invalid("a PostScript chunk is too long".into()))?;
+        buffer.clear();
+        buffer.extend_from_slice(&count.to_le_bytes());
+        buffer.extend_from_slice(chunk);
+        if dc.escape(POSTSCRIPT_PASSTHROUGH, &buffer) <= 0 {
+            return Err(dc.escape_error("sending PostScript to the printer"));
+        }
+    }
+    Ok(())
+}
+
+/// Prints `sheets` on `dc` as one document, one page per sheet, each sheet's EPS wrapped by
+/// [`postscript_wrapper`]. Any failure after the document started aborts it, so no half page is
+/// left in the spooler.
+#[cfg(any(windows, test))]
+pub(crate) fn send_postscript(
+    dc: &mut dyn EscapeDevice,
+    job: &PostScriptJob<'_>,
+    sheets: &[PostScriptSheet<'_>],
+    progress: &mut dyn FnMut(usize),
+) -> Result<()> {
+    if !escape_supported(dc, POSTSCRIPT_PASSTHROUGH) {
+        return Err(PrintError::Invalid(format!(
+            "the driver of “{}” does not take PostScript",
+            job.printer
+        )));
+    }
+    let page = dc.page()?;
+    dc.start_doc(job.title, job.output_file)?;
+    for (i, sheet) in sheets.iter().enumerate() {
+        let (head, tail) = postscript_wrapper(&page, sheet);
+        let sent = dc.start_page().and_then(|()| {
+            for part in [head.as_bytes(), sheet.eps, tail.as_bytes()] {
+                pass_through(dc, part)?;
+            }
+            dc.end_page()
+        });
+        if let Err(error) = sent {
+            dc.abort_doc();
+            return Err(error);
+        }
+        progress(i + 1);
+    }
+    dc.end_doc()
+}
+
 /// The PostScript before and after a sheet's EPS. The driver's user space at that point is
 /// GDI's (device pixels from the printable corner, y down); the sheet goes to its box, y up, in
 /// points, clipped to its edges. It runs on a dictionary stack of only the permanent
 /// dictionaries — the driver's own (Pscript_WinNT_Compat's short names among them) are set aside
 /// and put back after, since EPS procedures look some of the same names up — inside save and
 /// restore, with whatever it leaves on the operand stack removed.
+#[cfg(any(windows, test))]
 pub(crate) fn postscript_wrapper(page: &Page, sheet: &PostScriptSheet<'_>) -> (String, String) {
     let (dx, dy) = (f64::from(page.dpi.0) / 72.0, f64::from(page.dpi.1) / 72.0);
     let (x, y, w, h) = sheet.rect;
@@ -940,6 +1106,233 @@ mod tests {
         );
     }
 
+    const EPS: &[u8] =
+        b"%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 420 595\n%%EndComments\n0 0 moveto\n%%EOF\n";
+
+    #[test]
+    fn check_eps_takes_one_eps_with_a_bounding_box() {
+        assert!(check_eps(EPS).is_ok());
+        assert!(
+            check_eps(b"%!PS-Adobe-3.0 EPSF-3.0\r\n%%BoundingBox: (atend)\r\nq\r\n%%Trailer\r\n%%BoundingBox: 1 2 3 4\r\n")
+                .is_ok()
+        );
+        // A placed EPS inside the sheet is fine.
+        assert!(
+            check_eps(b"%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 1 1\n%%BeginDocument: x.eps\n%!PS-Adobe-3.0 EPSF-3.0\n%%EndDocument\n").is_ok()
+        );
+        for bad in [
+            &b"%!PS-Adobe-3.0\n%%BoundingBox: 0 0 1 1\n"[..],
+            b"\xC5\xD0\xD3\xC6 binary preview",
+            b"%!PS-Adobe-3.0 EPSF-3.0\n%%Title: x\n",
+            b"%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 0 1\n",
+            b"%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 a 1\n",
+            b"%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: (atend)\n",
+            b"%!PS-Adobe-3.0 EPSF-3.0\n%%EndComments\n%%BoundingBox: 0 0 1 1\n",
+            b"%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 1 1\nshowpage\n%!PS-Adobe-3.0\n",
+        ] {
+            assert!(
+                matches!(check_eps(bad), Err(PrintError::Invalid(_))),
+                "{}",
+                String::from_utf8_lossy(bad)
+            );
+        }
+        let mut big = EPS.to_vec();
+        big.resize(MAX_EPS_BYTES + 1, b' ');
+        assert!(matches!(check_eps(&big), Err(PrintError::Invalid(_))));
+    }
+
+    /// A fake PostScript driver: it records what the transport does, and fails where told to.
+    #[derive(Default)]
+    struct FakeDriver {
+        takes_postscript: bool,
+        /// Fail the n-th `POSTSCRIPT_PASSTHROUGH` escape (0-based).
+        fail_escape: Option<usize>,
+        escapes: Vec<(i32, Vec<u8>)>,
+        calls: Vec<&'static str>,
+        /// The PostScript the driver received, the count words removed.
+        received: Vec<u8>,
+    }
+
+    impl EscapeDevice for FakeDriver {
+        fn escape(&mut self, code: i32, input: &[u8]) -> i32 {
+            self.escapes.push((code, input.to_vec()));
+            match code {
+                QUERYESCSUPPORT => {
+                    let asked = i32::from_le_bytes(input.try_into().unwrap());
+                    i32::from(self.takes_postscript && asked == POSTSCRIPT_PASSTHROUGH)
+                }
+                POSTSCRIPT_PASSTHROUGH => {
+                    let sent = self
+                        .escapes
+                        .iter()
+                        .filter(|(c, _)| *c == POSTSCRIPT_PASSTHROUGH)
+                        .count();
+                    if self.fail_escape == Some(sent - 1) {
+                        return -1;
+                    }
+                    let count = usize::from(u16::from_le_bytes([input[0], input[1]]));
+                    assert_eq!(
+                        count,
+                        input.len() - 2,
+                        "the count word is the data's length"
+                    );
+                    self.received.extend_from_slice(&input[2..]);
+                    1
+                }
+                _ => 0,
+            }
+        }
+        fn page(&self) -> Result<Page> {
+            Ok(Page {
+                paper: (595.0, 842.0),
+                printable: (0.0, 0.0, 595.0, 842.0),
+                dpi: (600, 600),
+            })
+        }
+        fn start_doc(&mut self, _: &str, _: Option<&str>) -> Result<()> {
+            self.calls.push("StartDoc");
+            Ok(())
+        }
+        fn start_page(&mut self) -> Result<()> {
+            self.calls.push("StartPage");
+            Ok(())
+        }
+        fn end_page(&mut self) -> Result<()> {
+            self.calls.push("EndPage");
+            Ok(())
+        }
+        fn end_doc(&mut self) -> Result<()> {
+            self.calls.push("EndDoc");
+            Ok(())
+        }
+        fn abort_doc(&mut self) {
+            self.calls.push("AbortDoc");
+        }
+        fn escape_error(&self, what: &str) -> PrintError {
+            PrintError::System(what.into())
+        }
+    }
+
+    fn ps_job() -> PostScriptJob<'static> {
+        PostScriptJob {
+            printer: "fake",
+            settings: None,
+            title: "t",
+            output_file: None,
+        }
+    }
+
+    #[test]
+    fn the_escape_support_query_sends_the_escape_code() {
+        let mut driver = FakeDriver {
+            takes_postscript: true,
+            ..FakeDriver::default()
+        };
+        assert!(escape_supported(&mut driver, POSTSCRIPT_PASSTHROUGH));
+        assert_eq!(
+            driver.escapes,
+            vec![(QUERYESCSUPPORT, 4115i32.to_le_bytes().to_vec())]
+        );
+        assert!(!escape_supported(&mut driver, 4116));
+        let mut rgb_only = FakeDriver::default();
+        assert!(!escape_supported(&mut rgb_only, POSTSCRIPT_PASSTHROUGH));
+    }
+
+    #[test]
+    fn a_driver_without_passthrough_gets_no_job() {
+        let mut driver = FakeDriver::default();
+        let sheet = PostScriptSheet {
+            eps: EPS,
+            size: (420.0, 595.0),
+            rect: (0.0, 0.0, 420.0, 595.0),
+        };
+        let result = send_postscript(&mut driver, &ps_job(), &[sheet], &mut |_| {});
+        assert!(matches!(result, Err(PrintError::Invalid(_))));
+        assert!(driver.calls.is_empty());
+    }
+
+    #[test]
+    fn postscript_goes_in_counted_chunks_one_page_per_sheet() {
+        let mut long = EPS.to_vec();
+        long.resize(PASSTHROUGH_CHUNK * 2 + 5, b' ');
+        let sheets = [
+            PostScriptSheet {
+                eps: &long,
+                size: (420.0, 595.0),
+                rect: (0.0, 0.0, 420.0, 595.0),
+            },
+            PostScriptSheet {
+                eps: EPS,
+                size: (420.0, 595.0),
+                rect: (0.0, 0.0, 420.0, 595.0),
+            },
+        ];
+        let mut driver = FakeDriver {
+            takes_postscript: true,
+            ..FakeDriver::default()
+        };
+        let mut heard = Vec::new();
+        send_postscript(&mut driver, &ps_job(), &sheets, &mut |n| heard.push(n)).unwrap();
+        assert_eq!(heard, [1, 2]);
+        assert_eq!(
+            driver.calls,
+            [
+                "StartDoc",
+                "StartPage",
+                "EndPage",
+                "StartPage",
+                "EndPage",
+                "EndDoc"
+            ]
+        );
+        let chunks: Vec<usize> = driver
+            .escapes
+            .iter()
+            .filter(|(c, _)| *c == POSTSCRIPT_PASSTHROUGH)
+            .map(|(_, d)| d.len() - 2)
+            .collect();
+        assert!(chunks.iter().all(|&n| n > 0 && n <= PASSTHROUGH_CHUNK));
+        // The long sheet's EPS took three escapes: two full ones and the rest.
+        assert!(
+            chunks
+                .windows(3)
+                .any(|w| w == [PASSTHROUGH_CHUNK, PASSTHROUGH_CHUNK, 5])
+        );
+        let page = driver.page().unwrap();
+        let mut expected = Vec::new();
+        for sheet in &sheets {
+            let (head, tail) = postscript_wrapper(&page, sheet);
+            expected.extend_from_slice(head.as_bytes());
+            expected.extend_from_slice(sheet.eps);
+            expected.extend_from_slice(tail.as_bytes());
+        }
+        assert!(
+            driver.received == expected,
+            "the driver got the PostScript in order"
+        );
+    }
+
+    #[test]
+    fn a_failed_escape_aborts_the_job() {
+        let sheet = PostScriptSheet {
+            eps: EPS,
+            size: (420.0, 595.0),
+            rect: (0.0, 0.0, 420.0, 595.0),
+        };
+        let mut driver = FakeDriver {
+            takes_postscript: true,
+            fail_escape: Some(1),
+            ..FakeDriver::default()
+        };
+        let mut heard = Vec::new();
+        let result = send_postscript(&mut driver, &ps_job(), &[sheet, sheet], &mut |n| {
+            heard.push(n)
+        });
+        assert!(matches!(result, Err(PrintError::System(_))));
+        assert_eq!(driver.calls, ["StartDoc", "StartPage", "AbortDoc"]);
+        assert!(heard.is_empty());
+    }
+
     #[test]
     fn print_postscript_rejects_empty_sheets_before_any_system_call() {
         let job = PostScriptJob {
@@ -949,7 +1342,7 @@ mod tests {
             output_file: None,
         };
         let sheet = PostScriptSheet {
-            eps: b"%!",
+            eps: EPS,
             size: (100.0, 100.0),
             rect: (0.0, 0.0, 100.0, 100.0),
         };
@@ -966,6 +1359,10 @@ mod tests {
             },
             PostScriptSheet {
                 rect: (0.0, 0.0, -1.0, 100.0),
+                ..sheet
+            },
+            PostScriptSheet {
+                eps: b"%!PS-Adobe-3.0\nshowpage\n",
                 ..sheet
             },
         ] {
