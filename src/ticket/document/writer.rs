@@ -294,7 +294,7 @@ fn collect_namespace_from_name(name: &OwnedName, ns: &mut Namespace) {
 }
 
 /// Format the name as a string, with the prefix if present. But no namespace URI.
-fn format_name(name: &OwnedName) -> Cow<'_, String> {
+fn format_name(name: &OwnedName) -> Cow<'_, str> {
     if let Some(prefix) = name.prefix_ref() {
         Cow::Owned(format!("{}:{}", prefix, name.local_name))
     } else {
@@ -362,7 +362,10 @@ mod tests {
         let xml = String::from_utf8(document.to_xml()).unwrap();
         assert!(xml.contains(">psk:LongEdgeFirst<"), "{xml}");
         assert!(xml.contains(">ns0004:Letter<"), "{xml}");
-        assert!(xml.contains(r#"xmlns:ns0004="urn:only-used-in-a-value""#), "{xml}");
+        assert!(
+            xml.contains(r#"xmlns:ns0004="urn:only-used-in-a-value""#),
+            "{xml}"
+        );
         assert!(!xml.contains('{'), "{xml}");
     }
 }

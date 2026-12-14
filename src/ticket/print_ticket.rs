@@ -65,7 +65,7 @@ pub enum ToDevModeError {
 }
 
 #[derive(Error, Debug)]
-/// Represents an error occurred while reading the user's default print ticket.
+/// An error reading the printer or user defaults and converting them to a print ticket.
 pub enum UserDefaultError {
     /// Failed to open printer.
     #[error("Failed to open printer")]
@@ -96,6 +96,19 @@ impl PrintTicket {
     /// [`GetPrinter`]: https://learn.microsoft.com/en-us/windows/win32/printdocs/getprinter
     /// [`DocumentProperties`]: https://learn.microsoft.com/en-us/windows/win32/printdocs/documentproperties
     pub fn user_default(device: &PrinterDevice) -> Result<Self, UserDefaultError> {
+        Self::read_defaults(device, true)
+    }
+
+    /// The driver's default DEVMODE converted to a job-scope ticket. Keeping this driver's
+    /// namespace declarations in the base avoids duplicate private features on later merges.
+    pub fn default_for(device: &PrinterDevice) -> Result<Self, UserDefaultError> {
+        Self::read_defaults(device, false)
+    }
+
+    fn read_defaults(
+        device: &PrinterDevice,
+        use_user_preferences: bool,
+    ) -> Result<Self, UserDefaultError> {
         let printer_name = wchar::to_wide_chars(device.os_name());
         unsafe {
             let printer_handle = {
@@ -117,7 +130,9 @@ impl PrintTicket {
             // user saving Printing Preferences meanwhile), a few times at most, and they are used
             // only when they lie wholly within what was read.
             let mut needed = 0u32;
-            let _ = GetPrinterW(printer_handle, 9, None, ptr::addr_of_mut!(needed));
+            if use_user_preferences {
+                let _ = GetPrinterW(printer_handle, 9, None, ptr::addr_of_mut!(needed));
+            }
             // Lives until the end: `per_user` points into it.
             let mut info: Vec<u8>;
             let mut per_user: *const DEVMODEW = ptr::null();

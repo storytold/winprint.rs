@@ -220,7 +220,7 @@ mod tests {
     fn test_printer_should_be_local() {
         let device = null_device::thread_local();
         assert!(device.is_local());
-        assert_eq!(device.is_remote(), false);
+        assert!(!device.is_remote());
         assert_eq!(device.os_server(), "");
         // PRINTER_ATTRIBUTE_LOCAL == 0x00000040
         assert!(device.os_attributes() & 0x00000040 != 0);
