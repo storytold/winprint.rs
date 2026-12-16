@@ -18,12 +18,14 @@ use windows_sys::Win32::Graphics::Printing::{
     OpenPrinterW, PRINTER_ENUM_CONNECTIONS, PRINTER_ENUM_LOCAL, PRINTER_HANDLE, PRINTER_INFO_4W,
     PRINTER_INFO_9W,
 };
-use windows_sys::Win32::Storage::Xps::{AbortDoc, DOCINFOW, EndDoc, EndPage, StartDocW, StartPage};
+use windows_sys::Win32::Storage::Xps::{
+    AbortDoc, DOCINFOW, EndDoc, EndPage, ExtEscape, StartDocW, StartPage,
+};
 use windows_sys::Win32::UI::ColorSystem::{ICM_DONE_OUTSIDEDC, ICM_OFF, SetICMMode};
 
 use crate::{
-    ColorPolicy, DevMode, Job, Page, Primitive, PrintError, Printed, Printer, Result, RgbImage,
-    Shape,
+    ColorPolicy, DevMode, Job, Page, PostScriptJob, PostScriptSheet, Primitive, PrintError,
+    Printed, Printer, Result, RgbImage, Shape,
 };
 
 const IDOK: i32 = 1;
@@ -341,6 +343,71 @@ impl Dc {
     }
 }
 
+impl crate::EscapeDevice for Dc {
+    fn escape(&mut self, code: i32, input: &[u8]) -> i32 {
+        let Ok(len) = i32::try_from(input.len()) else {
+            return -1;
+        };
+        // SAFETY: a valid DC; `input` is `len` bytes alive for the call, and no output buffer is
+        // given, so the driver writes nothing back.
+        unsafe { ExtEscape(self.0, code, len, input.as_ptr(), 0, null_mut()) }
+    }
+
+    fn page(&self) -> Result<Page> {
+        Dc::page(self)
+    }
+
+    fn start_doc(&mut self, title: &str, output_file: Option<&str>) -> Result<()> {
+        let title = wide(title)?;
+        let output = output_file.map(wide).transpose()?;
+        let info = DOCINFOW {
+            cbSize: std::mem::size_of::<DOCINFOW>() as i32,
+            lpszDocName: title.as_ptr(),
+            lpszOutput: output.as_ref().map_or(null(), |o| o.as_ptr()),
+            lpszDatatype: null(),
+            fwType: 0,
+        };
+        // SAFETY: `info` and the strings it points to live for the call.
+        if unsafe { StartDocW(self.0, &info) } <= 0 {
+            return Err(last_error("starting the print job"));
+        }
+        Ok(())
+    }
+
+    fn start_page(&mut self) -> Result<()> {
+        // SAFETY: inside a started document on a valid DC.
+        if unsafe { StartPage(self.0) } <= 0 {
+            return Err(last_error("starting a page"));
+        }
+        Ok(())
+    }
+
+    fn end_page(&mut self) -> Result<()> {
+        // SAFETY: closes the page started on this DC.
+        if unsafe { EndPage(self.0) } <= 0 {
+            return Err(last_error("finishing a page"));
+        }
+        Ok(())
+    }
+
+    fn end_doc(&mut self) -> Result<()> {
+        // SAFETY: closes the document started on this DC.
+        if unsafe { EndDoc(self.0) } <= 0 {
+            return Err(last_error("finishing the print job"));
+        }
+        Ok(())
+    }
+
+    fn abort_doc(&mut self) {
+        // SAFETY: the job was started on this DC.
+        unsafe { AbortDoc(self.0) };
+    }
+
+    fn escape_error(&self, what: &str) -> PrintError {
+        last_error(what)
+    }
+}
+
 impl Drop for Dc {
     fn drop(&mut self) {
         // SAFETY: the DC came from CreateDCW and is deleted once.
@@ -596,6 +663,23 @@ pub fn print(job: &Job<'_>, pages: &[crate::PagePicture<'_, '_>]) -> Result<Prin
         device_rect: last,
         dpi: page.dpi,
     })
+}
+
+pub fn postscript_passthrough(printer: &str, settings: Option<&DevMode>) -> Result<bool> {
+    let mut dc = Dc::create(printer, settings, false)?;
+    Ok(crate::escape_supported(
+        &mut dc,
+        crate::POSTSCRIPT_PASSTHROUGH,
+    ))
+}
+
+pub fn print_postscript(
+    job: &PostScriptJob<'_>,
+    sheets: &[PostScriptSheet<'_>],
+    progress: &mut dyn FnMut(usize),
+) -> Result<()> {
+    let mut dc = Dc::create(job.printer, job.settings, false)?;
+    crate::send_postscript(&mut dc, job, sheets, progress)
 }
 
 #[cfg(test)]
