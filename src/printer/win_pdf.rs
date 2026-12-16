@@ -53,11 +53,14 @@ pub enum WinPdfPrinterError {
     },
     /// A page could not be rendered or recorded at the requested resolution.
     ///
-    /// Direct3D 11 guarantees textures only up to 16384 texels a side
-    /// (<https://learn.microsoft.com/windows/win32/direct3d11/overviews-direct3d-11-resources-limits>)
-    /// and Direct2D printing limits a bitmap to 65535 device units
-    /// (<https://learn.microsoft.com/windows/win32/direct2d/d1163>). Neither was reached when
-    /// pages were rendered whole up to A4 at 9600 dpi, but a driver or GPU may have its own limits.
+    /// A page is drawn at no more pixels a side than the Direct2D device's maximum bitmap size
+    /// ([`GetMaximumBitmapSize`](https://learn.microsoft.com/windows/win32/api/d2d1/nf-d2d1-id2d1rendertarget-getmaximumbitmapsize)):
+    /// 16384 at Direct3D feature level 11 and 8192 at 10
+    /// (<https://learn.microsoft.com/windows/win32/direct3d11/overviews-direct3d-11-devices-downlevel-intro>).
+    /// A larger page is drawn at a lower resolution, reduced by the same factor on both axes.
+    /// Direct2D printing limits a bitmap to 65535 device units
+    /// (<https://learn.microsoft.com/windows/win32/direct2d/d1163>), and a driver or GPU may have
+    /// its own limits.
     #[error("The page could not be rendered at {render_dpi:?} dpi ({render_size_px:?} pixels)")]
     RenderAtResolution {
         /// The render resolution.
@@ -155,14 +158,17 @@ impl WinPdfPrinter {
     }
 
     /// Override the resolution `Windows.Data.Pdf` draws a page at. By default it is the
-    /// resolution the job's ticket asks for ([`DxgiPrintContext::dpi`]).
+    /// resolution the job's ticket asks for ([`DxgiPrintContext::dpi`]). Either way, a page that
+    /// would be larger than the device's largest bitmap at that resolution is drawn at a lower
+    /// one (see [`WinPdfPrinterError::RenderAtResolution`]).
     pub fn override_render_dpi(&mut self, x: u32, y: u32) {
         self.override_render_dpi = Some((x, y));
     }
 
     /// Draw a page at no more than `dpi` on either axis. A job asking for more (or an
     /// [`override_render_dpi`](Self::override_render_dpi) above it) is drawn at `dpi` on its
-    /// larger axis, the other axis scaled by the same factor.
+    /// larger axis, the other axis scaled by the same factor. A page larger than the device's
+    /// largest bitmap at that resolution is drawn lower still.
     pub fn max_render_dpi(&mut self, dpi: u32) {
         self.max_render_dpi = Some(dpi);
     }
@@ -196,6 +202,75 @@ fn scaled(dips: f32, scale: f32) -> Result<u32, WinPdfPrinterError> {
         Ok(pixels as u32)
     } else {
         Err(WinPdfPrinterError::PageSize { dips, scale })
+    }
+}
+
+/// A horizontal and a vertical value: dots per inch, or pixels.
+type Pair = (u32, u32);
+
+/// A page that a print on this thread passed to the PDF renderer.
+#[cfg(test)]
+struct Drawn {
+    /// The page's size in DIPs.
+    dips: (f32, f32),
+    /// The resolution it was drawn at.
+    dpi: Pair,
+    /// The destination size passed to `RenderPageToDeviceContext`, in pixels.
+    destination: Pair,
+    /// The device's largest bitmap.
+    max_px: u32,
+}
+
+#[cfg(test)]
+thread_local! {
+    static DRAWN: std::cell::RefCell<Vec<Drawn>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The resolution a page of `dips` is drawn at, and its size in pixels there: `dpi`, or when a
+/// side would then be more than `max_px` pixels, `dpi` lowered by one factor on both axes so
+/// that neither side is. A `max_px` of 0 is no limit. A resolution of 0 on either axis, and a page
+/// larger than `max_px` pixels even at 1 dpi, are [`WinPdfPrinterError::PageSize`].
+fn within_bitmap(
+    dips: (f32, f32),
+    dpi: (u32, u32),
+    max_px: u32,
+) -> Result<(Pair, Pair), WinPdfPrinterError> {
+    let size_at = |dpi: (u32, u32)| -> Result<(u32, u32), WinPdfPrinterError> {
+        Ok((
+            scaled(dips.0, dpi.0 as f32 / DIP_PER_INCH)?,
+            scaled(dips.1, dpi.1 as f32 / DIP_PER_INCH)?,
+        ))
+    };
+    let fits = |size: (u32, u32)| max_px == 0 || (size.0 <= max_px && size.1 <= max_px);
+    if dpi.0 == 0 || dpi.1 == 0 {
+        return Ok((dpi, size_at(dpi)?));
+    }
+    // A size too large to count in pixels does not fit a limit either.
+    match size_at(dpi) {
+        Ok(size) if fits(size) => return Ok((dpi, size)),
+        Err(error) if max_px == 0 => return Err(error),
+        _ => {}
+    }
+    // The resolution with its larger axis at `larger`, the other scaled as `capped` scales it.
+    let at = |larger: u32| capped(dpi, Some(larger));
+    // The highest larger axis that fits, found by bisection: a page only grows with its
+    // resolution. `low` always fits or is 1, `high` never fits.
+    let (mut low, mut high) = (1, dpi.0.max(dpi.1));
+    while high - low > 1 {
+        let middle = low + (high - low) / 2;
+        if size_at(at(middle)).is_ok_and(fits) {
+            low = middle;
+        } else {
+            high = middle;
+        }
+    }
+    let dpi = at(low);
+    match size_at(dpi) {
+        Ok(size) if fits(size) => Ok((dpi, size)),
+        _ => Err(WinPdfPrinterError::PageSize {
+            dips: dips.0.max(dips.1),
+            scale: low as f32 / DIP_PER_INCH,
+        }),
     }
 }
 
@@ -280,11 +355,8 @@ impl WinPdfPrinter {
             self.override_render_dpi.unwrap_or(context.dpi),
             self.max_render_dpi,
         );
-        let scale = (
-            render_dpi.0 as f32 / DIP_PER_INCH,
-            render_dpi.1 as f32 / DIP_PER_INCH,
-        );
         unsafe {
+            let max_bitmap_px = d2d_context.GetMaximumBitmapSize();
             let pdf_document = load_document(path)?;
 
             let pdf_renderer = create_pdf_renderer(create_renderer, dxgi_device)?;
@@ -300,12 +372,10 @@ impl WinPdfPrinter {
                 // Without a destination size the page is drawn at its size in DIPs, so
                 // whatever Windows.Data.Pdf rasterizes (images, Type 3 glyphs) reaches the
                 // sheet at about 96 dpi. Draw it at the job's resolution and scale the result
-                // back to the page size.
+                // back to the page size, within the device's largest bitmap.
                 let pdf_size = pdf_page.Size().map_err(WinPdfPrinterError::RenderError)?;
-                let render_size_px = (
-                    scaled(pdf_size.Width, scale.0)?,
-                    scaled(pdf_size.Height, scale.1)?,
-                );
+                let (render_dpi, render_size_px) =
+                    within_bitmap((pdf_size.Width, pdf_size.Height), render_dpi, max_bitmap_px)?;
                 let at_resolution = |source| WinPdfPrinterError::RenderAtResolution {
                     render_dpi,
                     render_size_px,
@@ -322,12 +392,24 @@ impl WinPdfPrinter {
                     .map_err(WinPdfPrinterError::RenderError)?;
                 d2d_context.SetTarget(&command_list);
                 d2d_context.BeginDraw();
-                // Scale by the final pixel size, not by `scale`: the size is rounded up to
+                // Scale by the final pixel size, not by the resolution: the size is rounded up to
                 // whole pixels, and this keeps the page exactly its size.
                 d2d_context.SetTransform(&Matrix3x2::scale(
                     pdf_size.Width / pdf_render_options.DestinationWidth as f32,
                     pdf_size.Height / pdf_render_options.DestinationHeight as f32,
                 ));
+                #[cfg(test)]
+                DRAWN.with(|drawn| {
+                    drawn.borrow_mut().push(Drawn {
+                        dips: (pdf_size.Width, pdf_size.Height),
+                        dpi: render_dpi,
+                        destination: (
+                            pdf_render_options.DestinationWidth,
+                            pdf_render_options.DestinationHeight,
+                        ),
+                        max_px: max_bitmap_px,
+                    })
+                });
                 let rendered = pdf_renderer.RenderPageToDeviceContext(
                     &pdf_page,
                     d2d_context,
@@ -527,15 +609,46 @@ mod tests {
     }
 
     /// A4 at 1600 dpi is 13229 x 18709 px, taller than the 16384 texels Direct3D 11 allows a
-    /// texture. The page is still rendered whole, in one pass: `RenderPageToDeviceContext` records
-    /// into a command list and never allocates a page-sized texture.
+    /// texture. The page prints, drawn whole at the highest resolution that fits the device's
+    /// largest bitmap.
     #[test]
     fn a_page_larger_than_a_texture_prints_at_a_high_resolution() {
         let device = null_device::thread_local();
         let mut pdf = WinPdfPrinter::new(device);
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("test_data/test_document.pdf");
         pdf.override_render_dpi(1600, 1600);
+        super::DRAWN.with(|drawn| drawn.borrow_mut().clear());
         pdf.print(path.as_path(), Default::default()).unwrap();
+        let drawn = super::DRAWN.with(|drawn| drawn.take());
+        assert!(!drawn.is_empty());
+        for page in drawn {
+            let (dpi, size, max_px) = (page.dpi, page.destination, page.max_px);
+            assert!(max_px > 0, "{dpi:?} {size:?}");
+            assert!(
+                size.0 <= max_px && size.1 <= max_px,
+                "{dpi:?} {size:?} {max_px}"
+            );
+            let unlimited = super::within_bitmap(page.dips, (1600, 1600), 0).unwrap();
+            if unlimited.1 .0 <= max_px && unlimited.1 .1 <= max_px {
+                assert_eq!((dpi, size), unlimited, "{max_px}");
+            } else {
+                // Lowered to the highest whole resolution that fits, and no lower.
+                assert_eq!(dpi.0, dpi.1, "{dpi:?}");
+                assert!(dpi.0 < 1600, "{dpi:?} {max_px}");
+                let higher = super::within_bitmap(page.dips, (dpi.0 + 1, dpi.1 + 1), 0)
+                    .unwrap()
+                    .1;
+                assert!(
+                    higher.0 > max_px || higher.1 > max_px,
+                    "{dpi:?} {higher:?} {max_px}"
+                );
+                assert_eq!(
+                    size,
+                    super::within_bitmap(page.dips, dpi, 0).unwrap().1,
+                    "{dpi:?}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -547,6 +660,80 @@ mod tests {
         assert_eq!(capped((600, 600), None), (600, 600));
         assert_eq!(capped((600, 600), Some(0)), (600, 600));
         assert_eq!(capped((1, 9600), Some(300)), (1, 300));
+    }
+
+    /// A 16.93 x 12.6 in page at 1200 dpi is 20316 x 15121 px, more than the largest bitmap of a
+    /// feature level 11 device (16384) or a feature level 10 one (8192).
+    #[test]
+    fn a_page_larger_than_the_largest_bitmap_is_drawn_within_it() {
+        use super::within_bitmap;
+        let dips = (16.93 * 96.0, 12.6 * 96.0);
+        assert_eq!(
+            within_bitmap(dips, (1200, 1200), 0).unwrap().1,
+            (20316, 15121)
+        );
+        for max_px in [16384, 8192, 4096] {
+            let (dpi, size) = within_bitmap(dips, (1200, 1200), max_px).unwrap();
+            assert!(
+                size.0 <= max_px && size.1 <= max_px,
+                "{max_px}: {dpi:?} {size:?}"
+            );
+            assert_eq!(dpi.0, dpi.1, "{max_px}: {dpi:?}");
+            // The highest whole resolution that fits.
+            let higher = within_bitmap(dips, (dpi.0 + 1, dpi.1 + 1), 0).unwrap().1;
+            assert!(
+                higher.0 > max_px || higher.1 > max_px,
+                "{max_px}: {dpi:?} {higher:?}"
+            );
+        }
+        // Both axes are lowered by one factor, and a side checks against its own axis.
+        let (dpi, size) = within_bitmap(dips, (1200, 2400), 16384).unwrap();
+        assert!(size.0 <= 16384 && size.1 <= 16384, "{dpi:?} {size:?}");
+        assert!(dpi.1 >= 2 * dpi.0 - 1 && dpi.1 <= 2 * dpi.0 + 1, "{dpi:?}");
+    }
+
+    #[test]
+    fn a_page_within_the_largest_bitmap_keeps_its_resolution() {
+        use super::within_bitmap;
+        // A4 at 1200 dpi is 9922 x 14032 px.
+        let a4 = (793.7, 1122.5);
+        assert_eq!(
+            within_bitmap(a4, (1200, 1200), 16384).unwrap(),
+            ((1200, 1200), (9922, 14032))
+        );
+        // 600 x 1200 dpi on the large page is 10158 x 15121 px: each side fits on its own axis.
+        let large = (16.93 * 96.0, 12.6 * 96.0);
+        assert_eq!(
+            within_bitmap(large, (600, 1200), 16384).unwrap().0,
+            (600, 1200)
+        );
+        // A page too large for the bitmap even at 1 dpi is an error, not a page drawn over it.
+        let error = within_bitmap((1.0e6, 1.0e6), (300, 300), 8192).unwrap_err();
+        assert!(
+            matches!(error, super::WinPdfPrinterError::PageSize { .. }),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn a_resolution_too_high_to_count_in_pixels_is_lowered_to_the_largest_bitmap() {
+        use super::within_bitmap;
+        // 816 DIPs at 600,000,000 dpi is more pixels than a u32 holds.
+        let page = (816.0, 1056.0);
+        let request = (600_000_000, 600_000_000);
+        assert!(within_bitmap(page, request, 0).is_err());
+        let (dpi, size) = within_bitmap(page, request, 16384).unwrap();
+        assert!(size.0 <= 16384 && size.1 <= 16384, "{dpi:?} {size:?}");
+        assert!(dpi.0 > 1000, "{dpi:?}");
+        // A resolution of 0 on either axis is never raised to 1.
+        for request in [(0, 0), (0, 1200), (1200, 0)] {
+            for max_px in [0, 16384] {
+                assert!(
+                    within_bitmap(page, request, max_px).is_err(),
+                    "{request:?} {max_px}"
+                );
+            }
+        }
     }
 
     #[test]
