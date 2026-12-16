@@ -13,7 +13,7 @@ use windows_sys::Win32::Storage::Xps::{AbortDoc, DOCINFOW, EndDoc, EndPage, Star
 use windows_sys::Win32::UI::ColorSystem::{ICM_DONE_OUTSIDEDC, ICM_MODE, ICM_OFF, SetICMMode};
 
 use super::{Dc, aligned_copy, dib, last_error, properties, wide};
-use crate::document::check_device_rect;
+use crate::document::{check_device_rect, page_settings};
 use crate::{ColorPolicy, DevMode, DocumentJob, Page, PrintError, Result, RgbImage};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -115,16 +115,8 @@ impl Doc {
 
     /// New settings from the next page on, validated by the driver like the job's own.
     fn reset(&mut self, settings: &DevMode) -> Result<()> {
-        let settings = if self.manual_copies {
-            settings.for_manual_copies()?
-        } else {
-            settings.clone()
-        };
-        let merged = properties(&self.printer, Some(&settings), None, false)?.ok_or_else(|| {
-            PrintError::Invalid(format!(
-                "printer “{}” refused this page's settings",
-                self.printer
-            ))
+        let merged = page_settings(&self.printer, settings, self.manual_copies, |s| {
+            properties(&self.printer, Some(s), None, false)
         })?;
         let buf = aligned_copy(&merged);
         // SAFETY: a valid printer DC between pages; `buf` is aligned settings from this printer's

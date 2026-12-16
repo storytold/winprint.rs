@@ -207,6 +207,32 @@ pub(crate) fn check_emf(emf: &[u8]) -> Result<()> {
     }
 }
 
+/// A page's new settings as the driver merged them. With manual copies the request asks for one
+/// uncollated copy, and settings the driver returns that would multiply pages are refused, as
+/// when the job's DC is made: the caller already sends every copy.
+#[cfg(any(windows, test))]
+pub(crate) fn page_settings(
+    printer: &str,
+    requested: &DevMode,
+    manual_copies: bool,
+    driver: impl FnOnce(&DevMode) -> Result<Option<DevMode>>,
+) -> Result<DevMode> {
+    let request = if manual_copies {
+        requested.for_manual_copies()?
+    } else {
+        requested.clone()
+    };
+    let merged = driver(&request)?.ok_or_else(|| {
+        PrintError::Invalid(format!("printer “{printer}” refused this page's settings"))
+    })?;
+    if manual_copies && !merged.has_manual_copies() {
+        return Err(PrintError::Invalid(format!(
+            "printer “{printer}” changed this page's single-copy settings; the job was cancelled"
+        )));
+    }
+    Ok(merged)
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 pub(crate) mod tests {
@@ -312,6 +338,49 @@ pub(crate) mod tests {
         assert!(check_device_rect(tiny).is_err(), "{tiny:?}");
         let dot = crate::device_rect(&page, (10.0, 10.0, 1.0, 1.0));
         assert_eq!(check_device_rect(dot), Ok(dot));
+    }
+
+    /// Settings with `dmFields`, `dmCopies` and `dmCollate` set; 220 bytes, no private part.
+    fn settings(fields: u32, copies: i16, collate: i16) -> DevMode {
+        let mut b = vec![0u8; 220];
+        b[68..70].copy_from_slice(&220u16.to_le_bytes());
+        b[72..76].copy_from_slice(&fields.to_le_bytes());
+        b[86..88].copy_from_slice(&copies.to_le_bytes());
+        b[100..102].copy_from_slice(&collate.to_le_bytes());
+        DevMode::from_bytes(b).unwrap()
+    }
+
+    #[test]
+    fn a_page_reset_the_driver_turns_back_to_driver_copies_is_refused() {
+        let asked = settings(0x8100, 3, 1);
+        // The driver is asked for one uncollated copy, and answering with copies stops the page.
+        let mut seen = None;
+        let back = page_settings("p", &asked, true, |s| {
+            seen = Some(s.clone());
+            Ok(Some(settings(0x8100, 3, 0)))
+        });
+        assert!(matches!(back, Err(PrintError::Invalid(_))), "{back:?}");
+        assert!(seen.is_some_and(|s| s.has_manual_copies()));
+        let collated = page_settings("p", &asked, true, |_| Ok(Some(settings(0x8100, 1, 1))));
+        assert!(matches!(collated, Err(PrintError::Invalid(_))));
+        // A driver that keeps one copy, or drops copy fields it can't honour, prints the page.
+        let kept = settings(0x8100, 1, 0);
+        assert_eq!(
+            page_settings("p", &asked, true, |_| Ok(Some(kept.clone()))),
+            Ok(kept)
+        );
+        let dropped = settings(0, 9, 1);
+        assert_eq!(
+            page_settings("p", &asked, true, |_| Ok(Some(dropped.clone()))),
+            Ok(dropped)
+        );
+        // Refused settings stop the page; without manual copies the driver's answer stands.
+        assert!(page_settings("p", &asked, true, |_| Ok(None)).is_err());
+        let driver_copies = settings(0x8100, 3, 1);
+        assert_eq!(
+            page_settings("p", &asked, false, |_| Ok(Some(driver_copies.clone()))),
+            Ok(driver_copies)
+        );
     }
 
     #[cfg(not(windows))]
