@@ -19,5 +19,5 @@ pub use gdi_pdf::{GdiPdfPrinter, GdiPdfPrinterError, GdiPdfScaling};
 pub use image::{ImagePrinter, ImagePrinterError};
 #[cfg(feature = "pdfium")]
 pub use pdfium::{PdfiumPrinter, PdfiumPrinterError};
-pub use win_pdf::{WinPdfPrinter, WinPdfPrinterError};
+pub use win_pdf::{PageStep, WinPdfPrinter, WinPdfPrinterError};
 pub use xps::{XpsPrinter, XpsPrinterError};

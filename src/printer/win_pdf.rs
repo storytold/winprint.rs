@@ -51,7 +51,7 @@ pub enum WinPdfPrinterError {
         /// The factor of the requested resolution over 96 dpi.
         scale: f32,
     },
-    /// A page could not be rendered or recorded at the requested resolution.
+    /// A page could not be drawn or added to the print job. `step` names the call that failed.
     ///
     /// A page is drawn at no more pixels a side than the Direct2D device's maximum bitmap size
     /// ([`GetMaximumBitmapSize`](https://learn.microsoft.com/windows/win32/api/d2d1/nf-d2d1-id2d1rendertarget-getmaximumbitmapsize)):
@@ -61,8 +61,12 @@ pub enum WinPdfPrinterError {
     /// Direct2D printing limits a bitmap to 65535 device units
     /// (<https://learn.microsoft.com/windows/win32/direct2d/d1163>), and a driver or GPU may have
     /// its own limits.
-    #[error("The page could not be rendered at {render_dpi:?} dpi ({render_size_px:?} pixels)")]
+    #[error("Page {page} {step} at {render_dpi:?} dpi ({render_size_px:?} pixels)")]
     RenderAtResolution {
+        /// The page's number in the document, from 1.
+        page: u32,
+        /// The step that failed.
+        step: PageStep,
         /// The render resolution.
         render_dpi: (u32, u32),
         /// The render size in pixels at that resolution.
@@ -79,6 +83,30 @@ pub enum WinPdfPrinterError {
     /// the loader's error code. No print job was created.
     #[error("The Windows PDF renderer (windows.data.pdf.dll) is not available on this system")]
     PdfRendererUnavailable(#[source] windows::core::Error),
+}
+
+/// The step of printing a page that failed, in [`WinPdfPrinterError::RenderAtResolution`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PageStep {
+    /// [`RenderPageToDeviceContext`](https://learn.microsoft.com/windows/win32/api/windows.data.pdf.interop/nf-windows-data-pdf-interop-ipdfrenderernative-renderpagetodevicecontext)
+    /// draws the PDF page.
+    Draw,
+    /// [`EndDraw`](https://learn.microsoft.com/windows/win32/api/d2d1/nf-d2d1-id2d1rendertarget-enddraw)
+    /// ends the drawing and reports an error from any drawing call before it.
+    EndDraw,
+    /// [`AddPage`](https://learn.microsoft.com/windows/win32/api/d2d1_1/nf-d2d1_1-id2d1printcontrol-addpage)
+    /// converts the drawn page for the print system.
+    AddPage,
+}
+
+impl std::fmt::Display for PageStep {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Draw => "could not be drawn (RenderPageToDeviceContext)",
+            Self::EndDraw => "could not be drawn (EndDraw)",
+            Self::AddPage => "could not be added to the print job (AddPage)",
+        })
+    }
 }
 
 /// The system library that exports
@@ -224,6 +252,8 @@ struct Drawn {
 #[cfg(test)]
 thread_local! {
     static DRAWN: std::cell::RefCell<Vec<Drawn>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The step that a print on this thread reports as failed with `E_FAIL`, on every page.
+    static FAILING: std::cell::Cell<Option<PageStep>> = const { std::cell::Cell::new(None) };
 }
 
 /// The resolution a page of `dips` is drawn at, and its size in pixels there: `dpi`, or when a
@@ -376,10 +406,21 @@ impl WinPdfPrinter {
                 let pdf_size = pdf_page.Size().map_err(WinPdfPrinterError::RenderError)?;
                 let (render_dpi, render_size_px) =
                     within_bitmap((pdf_size.Width, pdf_size.Height), render_dpi, max_bitmap_px)?;
-                let at_resolution = |source| WinPdfPrinterError::RenderAtResolution {
-                    render_dpi,
-                    render_size_px,
-                    source,
+                let checked = |step: PageStep, result: windows::core::Result<()>| {
+                    #[cfg(test)]
+                    let result = match FAILING.get() {
+                        Some(failing) if failing == step => {
+                            Err(windows::Win32::Foundation::E_FAIL.into())
+                        }
+                        _ => result,
+                    };
+                    result.map_err(|source| WinPdfPrinterError::RenderAtResolution {
+                        page: i + 1,
+                        step,
+                        render_dpi,
+                        render_size_px,
+                        source,
+                    })
                 };
                 let pdf_render_options = PDF_RENDER_PARAMS {
                     DestinationWidth: render_size_px.0,
@@ -416,8 +457,8 @@ impl WinPdfPrinter {
                     Some(&pdf_render_options),
                 );
                 d2d_context.SetTransform(&Matrix3x2::identity());
-                rendered.map_err(at_resolution)?;
-                d2d_context.EndDraw(None, None).map_err(at_resolution)?;
+                checked(PageStep::Draw, rendered)?;
+                checked(PageStep::EndDraw, d2d_context.EndDraw(None, None))?;
                 command_list
                     .Close()
                     .map_err(WinPdfPrinterError::RenderError)?;
@@ -426,9 +467,10 @@ impl WinPdfPrinter {
                     width: pdf_size.Width,
                     height: pdf_size.Height,
                 };
-                print_control
-                    .AddPage(&command_list, dx_size, None, None, None)
-                    .map_err(at_resolution)?;
+                checked(
+                    PageStep::AddPage,
+                    print_control.AddPage(&command_list, dx_size, None, None, None),
+                )?;
                 progress(i + 1, page_count);
             }
         }
@@ -606,6 +648,45 @@ mod tests {
         let pdf = WinPdfPrinter::new(device);
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("test_data/test_document.pdf");
         pdf.print(path.as_path(), Default::default()).unwrap();
+    }
+
+    /// Each step that can fail for a page returns an error with the page and that step, and its
+    /// message names the call.
+    #[test]
+    fn a_failed_page_names_its_number_and_the_step() {
+        use super::{PageStep, WinPdfPrinterError};
+        use windows::Win32::Foundation::E_FAIL;
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("test_data/test_document.pdf");
+        for (step, message) in [
+            (
+                PageStep::Draw,
+                "Page 1 could not be drawn (RenderPageToDeviceContext) at ",
+            ),
+            (PageStep::EndDraw, "Page 1 could not be drawn (EndDraw) at "),
+            (
+                PageStep::AddPage,
+                "Page 1 could not be added to the print job (AddPage) at ",
+            ),
+        ] {
+            let pdf = WinPdfPrinter::new(null_device::thread_local());
+            super::FAILING.set(Some(step));
+            let result = pdf.print(path.as_path(), Default::default());
+            super::FAILING.set(None);
+            let error = result.unwrap_err();
+            assert!(error.to_string().starts_with(message), "{error}");
+            match error {
+                WinPdfPrinterError::RenderAtResolution {
+                    page,
+                    step: failed,
+                    source,
+                    ..
+                } => {
+                    assert_eq!((page, failed), (1, step));
+                    assert_eq!(source.code(), E_FAIL);
+                }
+                error => panic!("unexpected error: {error}"),
+            }
+        }
     }
 
     /// A4 at 1600 dpi is 13229 x 18709 px, taller than the 16384 texels Direct3D 11 allows a
