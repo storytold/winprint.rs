@@ -173,6 +173,7 @@ pub(crate) fn check_rect(rect: (f64, f64, f64, f64)) -> Result<()> {
 
 /// A destination of at least one device pixel each way. A rect that rounds to nothing is refused
 /// before any system call, so a caller's tiny rect fails that call and not the whole job.
+#[cfg(any(windows, test))]
 pub(crate) fn check_device_rect(dest: (i32, i32, i32, i32)) -> Result<(i32, i32, i32, i32)> {
     if dest.2 > 0 && dest.3 > 0 {
         Ok(dest)
