@@ -3,7 +3,7 @@
 //! caller places them, and ended before the next one is made, so no job holds every page in
 //! memory. A page may change the paper or orientation (`ResetDC`) before it starts.
 
-use crate::{ColorPolicy, DevMode, Page, PrintError, Result, RgbImage};
+use crate::{ColorPolicy, DevMode, JobOutcome, Page, PrintError, Result, RgbImage};
 
 /// The largest metafile one page plays.
 pub const MAX_METAFILE_BYTES: usize = 512 * 1024 * 1024;
@@ -30,7 +30,8 @@ pub struct DocumentJob<'a> {
     pub manual_copies: bool,
 }
 
-/// An open print job. Dropping it before [`Document::finish`] cancels the job.
+/// An open print job. Dropping it before [`Document::finish`] tries to cancel the job; a drop
+/// cannot report that the cancel failed, so use [`Document::cancel`] when that matters.
 pub struct Document {
     #[cfg(windows)]
     inner: crate::windows::document::Doc,
@@ -53,6 +54,17 @@ impl Document {
             let _ = job;
             Err(PrintError::Unsupported)
         }
+    }
+
+    /// The spooler's number for this job, to find it in the print queue. A job that fails reports
+    /// the same number in [`PrintError::Job`].
+    pub fn job_id(&self) -> u32 {
+        #[cfg(windows)]
+        {
+            self.inner.job_id()
+        }
+        #[cfg(not(windows))]
+        match self._never {}
     }
 
     /// The sheet the next page prints on, as the current settings make it.
@@ -131,7 +143,20 @@ impl Document {
         match self._never {}
     }
 
-    /// Ends the job (a page still open is ended first).
+    /// Cancels the job. A job an earlier failure already closed returns that failure's `Invalid`
+    /// error here, not a new outcome. `Err` means the cancellation itself failed ([`JobOutcome::CancelFailed`])
+    /// and the job may still print.
+    pub fn cancel(self) -> Result<()> {
+        #[cfg(windows)]
+        {
+            self.inner.cancel()
+        }
+        #[cfg(not(windows))]
+        match self._never {}
+    }
+
+    /// Ends the job (a page still open is ended first). A [`JobOutcome::Unknown`] failure means
+    /// the job may have been sent: do not resend it before checking the queue.
     pub fn finish(self) -> Result<()> {
         #[cfg(windows)]
         {
@@ -139,6 +164,29 @@ impl Document {
         }
         #[cfg(not(windows))]
         match self._never {}
+    }
+}
+
+/// The error for a failed job. `cancel` is the result of the cancellation tried after `cause`,
+/// or `None` when none was possible (ending the job failed: its outcome is unknown).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn job_failure(id: u32, cause: &PrintError, cancel: Option<Result<()>>) -> PrintError {
+    match cancel {
+        Some(Ok(())) => PrintError::Job {
+            id,
+            outcome: JobOutcome::Cancelled,
+            detail: cause.to_string(),
+        },
+        Some(Err(e)) => PrintError::Job {
+            id,
+            outcome: JobOutcome::CancelFailed,
+            detail: format!("{cause}; cancelling it failed: {e}"),
+        },
+        None => PrintError::Job {
+            id,
+            outcome: JobOutcome::Unknown,
+            detail: cause.to_string(),
+        },
     }
 }
 
@@ -238,6 +286,67 @@ pub(crate) fn page_settings(
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn a_cancelled_job_says_so() {
+        let cause = PrintError::System("finishing a page failed: x".into());
+        let e = job_failure(7, &cause, Some(Ok(())));
+        assert!(matches!(
+            e,
+            PrintError::Job {
+                id: 7,
+                outcome: JobOutcome::Cancelled,
+                ..
+            }
+        ));
+        assert!(e.to_string().contains("was cancelled"));
+    }
+
+    #[test]
+    fn a_failed_cancel_is_not_reported_as_cancelled() {
+        let cause = PrintError::System("finishing a page failed: x".into());
+        let cancel = Err(PrintError::System(
+            "cancelling the print job failed: y".into(),
+        ));
+        let e = job_failure(7, &cause, Some(cancel));
+        assert!(matches!(
+            e,
+            PrintError::Job {
+                id: 7,
+                outcome: JobOutcome::CancelFailed,
+                ..
+            }
+        ));
+        let text = e.to_string();
+        assert!(text.contains("finishing a page failed: x"), "{text}");
+        assert!(
+            text.contains("cancelling the print job failed: y"),
+            "{text}"
+        );
+        assert!(
+            text.contains("may still print") && !text.contains("was cancelled"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn an_unfinished_end_is_unknown() {
+        let cause = PrintError::System("finishing the print job failed: z".into());
+        let e = job_failure(9, &cause, None);
+        assert!(matches!(
+            e,
+            PrintError::Job {
+                id: 9,
+                outcome: JobOutcome::Unknown,
+                ..
+            }
+        ));
+        let text = e.to_string();
+        assert!(
+            text.contains("may or may not have been sent") && text.contains('9'),
+            "{text}"
+        );
+    }
 
     /// A one-rectangle EMF: header, `EMR_RECTANGLE` (0,0)-(100,50), `EMR_EOF`.
     pub(crate) fn emf_with_a_rectangle() -> Vec<u8> {

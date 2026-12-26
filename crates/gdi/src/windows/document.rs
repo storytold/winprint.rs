@@ -13,8 +13,8 @@ use windows_sys::Win32::Storage::Xps::{AbortDoc, DOCINFOW, EndDoc, EndPage, Star
 use windows_sys::Win32::UI::ColorSystem::{ICM_DONE_OUTSIDEDC, ICM_MODE, ICM_OFF, SetICMMode};
 
 use super::{Dc, aligned_copy, dib, last_error, properties, wide};
-use crate::document::{check_device_rect, page_settings};
-use crate::{ColorPolicy, DevMode, DocumentJob, Page, PrintError, Result, RgbImage};
+use crate::document::{check_device_rect, job_failure, page_settings};
+use crate::{ColorPolicy, DevMode, DocumentJob, JobOutcome, Page, PrintError, Result, RgbImage};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum State {
@@ -25,6 +25,7 @@ enum State {
 
 pub struct Doc {
     dc: Dc,
+    job_id: u32,
     page: Page,
     state: State,
     color_mode: ICM_MODE,
@@ -54,11 +55,13 @@ impl Doc {
             ColorPolicy::ApplicationManaged | ColorPolicy::Unmanaged => ICM_DONE_OUTSIDEDC,
         };
         // SAFETY: `info` and the strings it points to are alive for the call; StartDoc copies them.
-        if unsafe { StartDocW(dc.0, &info) } <= 0 {
+        let job_id = unsafe { StartDocW(dc.0, &info) };
+        let Some(job_id) = u32::try_from(job_id).ok().filter(|&id| id > 0) else {
             return Err(last_error("starting the print job"));
-        }
+        };
         Ok(Doc {
             dc,
+            job_id,
             page,
             state: State::Between,
             color_mode,
@@ -71,14 +74,43 @@ impl Doc {
         self.page
     }
 
-    /// Cancels the job and hands back `error`.
-    fn abort(&mut self, error: PrintError) -> PrintError {
-        if self.state != State::Closed {
-            self.state = State::Closed;
-            // SAFETY: the document was started on this DC and is aborted once.
-            unsafe { AbortDoc(self.dc.0) };
+    pub fn job_id(&self) -> u32 {
+        self.job_id
+    }
+
+    /// Tries to cancel the job; `Err` when the system refused.
+    fn try_abort(&mut self) -> Result<()> {
+        if self.state == State::Closed {
+            return Ok(());
         }
-        error
+        self.state = State::Closed;
+        // SAFETY: the document was started on this DC and is aborted once.
+        if unsafe { AbortDoc(self.dc.0) } <= 0 {
+            return Err(last_error("cancelling the print job"));
+        }
+        Ok(())
+    }
+
+    /// Cancels the job and hands back `error` with what is known of the job. An error from a
+    /// call after the job was already closed passes through unchanged.
+    fn abort(&mut self, error: PrintError) -> PrintError {
+        if self.state == State::Closed {
+            return error;
+        }
+        let cancel = self.try_abort();
+        job_failure(self.job_id, &error, Some(cancel))
+    }
+
+    /// After an earlier failure already closed the job this is `closed()`: that error carried the outcome.
+    pub fn cancel(mut self) -> Result<()> {
+        if self.state == State::Closed {
+            return Err(closed());
+        }
+        self.try_abort().map_err(|e| PrintError::Job {
+            id: self.job_id,
+            outcome: JobOutcome::CancelFailed,
+            detail: e.to_string(),
+        })
     }
 
     fn in_page(&self) -> Result<()> {
@@ -227,12 +259,14 @@ impl Doc {
         if self.state == State::Closed {
             return Err(closed());
         }
+        // The job is over whatever the answer: a failed EndDoc is not cancelled (it may already be
+        // spooled), its outcome is unknown.
+        self.state = State::Closed;
         // SAFETY: closes the document started on this DC.
         if unsafe { EndDoc(self.dc.0) } <= 0 {
-            // Drop cancels the job, so it doesn't stay queued half sent.
-            return Err(last_error("finishing the print job"));
+            let e = last_error("finishing the print job");
+            return Err(job_failure(self.job_id, &e, None));
         }
-        self.state = State::Closed;
         Ok(())
     }
 }
@@ -362,6 +396,7 @@ mod tests {
             manual_copies: false,
         };
         let mut doc = Document::start(&job).unwrap();
+        assert!(doc.job_id() > 0);
         let data = [0u8; 3];
         let pixel = RgbImage {
             width: 1,
@@ -378,5 +413,22 @@ mod tests {
             std::fs::metadata(&out).map_or(true, |m| m.len() == 0),
             "no document was written"
         );
+    }
+
+    /// A job has a spooler number, and `cancel` reports success on a printer that accepts it.
+    #[test]
+    #[ignore = "needs a nul: printer named ZZ-TEST Epson B (no output); run by hand"]
+    fn a_job_reports_its_id_and_cancels() {
+        let job = DocumentJob {
+            printer: "ZZ-TEST Epson B (no output)",
+            settings: None,
+            title: "winprint cancel test",
+            output_file: None,
+            color_policy: ColorPolicy::Unmanaged,
+            manual_copies: false,
+        };
+        let doc = Document::start(&job).unwrap();
+        assert!(doc.job_id() > 0);
+        doc.cancel().unwrap();
     }
 }
