@@ -276,7 +276,7 @@ pub(crate) fn page_settings(
     })?;
     if manual_copies && !merged.has_manual_copies() {
         return Err(PrintError::Invalid(format!(
-            "printer “{printer}” changed this page's single-copy settings; the job was cancelled"
+            "printer “{printer}” changed this page's single-copy settings"
         )));
     }
     Ok(merged)

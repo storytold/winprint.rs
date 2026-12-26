@@ -6,8 +6,8 @@ use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::RECT;
 use windows_sys::Win32::Graphics::Gdi::{
-    COLORONCOLOR, DEVMODEW, DIB_RGB_COLORS, DeleteEnhMetaFile, HALFTONE, PlayEnhMetaFile, ResetDCW,
-    SRCCOPY, SetBrushOrgEx, SetEnhMetaFileBits, SetStretchBltMode, StretchDIBits,
+    COLORONCOLOR, DEVMODEW, DIB_RGB_COLORS, DeleteEnhMetaFile, HALFTONE, HDC, PlayEnhMetaFile,
+    ResetDCW, SRCCOPY, SetBrushOrgEx, SetEnhMetaFileBits, SetStretchBltMode, StretchDIBits,
 };
 use windows_sys::Win32::Storage::Xps::{AbortDoc, DOCINFOW, EndDoc, EndPage, StartDocW, StartPage};
 use windows_sys::Win32::UI::ColorSystem::{ICM_DONE_OUTSIDEDC, ICM_MODE, ICM_OFF, SetICMMode};
@@ -23,7 +23,28 @@ enum State {
     Closed,
 }
 
+/// The calls whose failure decides a job's outcome, behind function pointers so tests can fail them.
+#[derive(Clone, Copy)]
+struct Calls {
+    abort_doc: fn(HDC) -> i32,
+    end_doc: fn(HDC) -> i32,
+    end_page: fn(HDC) -> i32,
+}
+
+impl Calls {
+    // Callers pass `Doc`'s own DC, which stays valid while the `Doc` lives.
+    const SYSTEM: Calls = Calls {
+        // SAFETY: aborts the document started on that DC.
+        abort_doc: |dc| unsafe { AbortDoc(dc) },
+        // SAFETY: ends the document started on that DC.
+        end_doc: |dc| unsafe { EndDoc(dc) },
+        // SAFETY: ends the page started on that DC.
+        end_page: |dc| unsafe { EndPage(dc) },
+    };
+}
+
 pub struct Doc {
+    calls: Calls,
     dc: Dc,
     job_id: u32,
     page: Page,
@@ -60,6 +81,7 @@ impl Doc {
             return Err(last_error("starting the print job"));
         };
         Ok(Doc {
+            calls: Calls::SYSTEM,
             dc,
             job_id,
             page,
@@ -84,8 +106,7 @@ impl Doc {
             return Ok(());
         }
         self.state = State::Closed;
-        // SAFETY: the document was started on this DC and is aborted once.
-        if unsafe { AbortDoc(self.dc.0) } <= 0 {
+        if (self.calls.abort_doc)(self.dc.0) <= 0 {
             return Err(last_error("cancelling the print job"));
         }
         Ok(())
@@ -243,8 +264,7 @@ impl Doc {
 
     pub fn end_page(&mut self) -> Result<()> {
         self.in_page()?;
-        // SAFETY: closes the page started on this DC.
-        if unsafe { EndPage(self.dc.0) } <= 0 {
+        if (self.calls.end_page)(self.dc.0) <= 0 {
             let e = last_error("finishing a page");
             return Err(self.abort(e));
         }
@@ -262,8 +282,7 @@ impl Doc {
         // The job is over whatever the answer: a failed EndDoc is not cancelled (it may already be
         // spooled), its outcome is unknown.
         self.state = State::Closed;
-        // SAFETY: closes the document started on this DC.
-        if unsafe { EndDoc(self.dc.0) } <= 0 {
+        if (self.calls.end_doc)(self.dc.0) <= 0 {
             let e = last_error("finishing the print job");
             return Err(job_failure(self.job_id, &e, None));
         }
@@ -274,8 +293,7 @@ impl Doc {
 impl Drop for Doc {
     fn drop(&mut self) {
         if self.state != State::Closed {
-            // SAFETY: the document was started on this DC and not yet ended.
-            unsafe { AbortDoc(self.dc.0) };
+            (self.calls.abort_doc)(self.dc.0);
         }
     }
 }
@@ -283,7 +301,139 @@ impl Drop for Doc {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
-    use crate::{ColorPolicy, Document, DocumentJob, PrintError, RgbImage};
+    use std::cell::Cell;
+
+    use super::{Calls, Doc, State};
+    use crate::windows::Dc;
+    use crate::{ColorPolicy, Document, DocumentJob, JobOutcome, Page, PrintError, RgbImage};
+    use windows_sys::Win32::Graphics::Gdi::HDC;
+
+    thread_local! {
+        static ABORTS: Cell<u32> = const { Cell::new(0) };
+        static ENDS: Cell<u32> = const { Cell::new(0) };
+    }
+
+    fn abort_fails(_: HDC) -> i32 {
+        ABORTS.with(|c| c.set(c.get() + 1));
+        0
+    }
+    fn abort_works(_: HDC) -> i32 {
+        ABORTS.with(|c| c.set(c.get() + 1));
+        1
+    }
+    fn end_fails(_: HDC) -> i32 {
+        ENDS.with(|c| c.set(c.get() + 1));
+        0
+    }
+    fn end_works(_: HDC) -> i32 {
+        ENDS.with(|c| c.set(c.get() + 1));
+        1
+    }
+
+    /// A job on a null DC whose closing calls are the given fakes: no printer involved.
+    fn fake(state: State, calls: Calls) -> Doc {
+        ABORTS.with(|c| c.set(0));
+        ENDS.with(|c| c.set(0));
+        Doc {
+            calls,
+            dc: Dc(std::ptr::null_mut()),
+            job_id: 77,
+            page: Page {
+                paper: (612.0, 792.0),
+                printable: (0.0, 0.0, 612.0, 792.0),
+                dpi: (300, 300),
+            },
+            state,
+            color_mode: 0,
+            manual_copies: false,
+            printer: String::new(),
+        }
+    }
+
+    fn calls(
+        abort_doc: fn(HDC) -> i32,
+        end_doc: fn(HDC) -> i32,
+        end_page: fn(HDC) -> i32,
+    ) -> Calls {
+        Calls {
+            abort_doc,
+            end_doc,
+            end_page,
+        }
+    }
+
+    fn job_outcome(e: PrintError) -> (u32, JobOutcome) {
+        job_detail(e).0
+    }
+
+    fn job_detail(e: PrintError) -> ((u32, JobOutcome), String) {
+        match e {
+            PrintError::Job {
+                id,
+                outcome,
+                detail,
+            } => ((id, outcome), detail),
+            other => panic!("not a job error: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_refused_cancel_is_cancel_failed_with_the_job_id() {
+        let doc = fake(State::Between, calls(abort_fails, end_works, end_works));
+        let (id, outcome) = job_outcome(doc.cancel().unwrap_err());
+        assert_eq!((id, outcome), (77, JobOutcome::CancelFailed));
+        assert_eq!(ABORTS.with(Cell::get), 1, "no second AbortDoc from Drop");
+    }
+
+    #[test]
+    fn a_refused_cancel_after_a_failed_page_is_cancel_failed() {
+        let mut doc = fake(State::InPage, calls(abort_fails, end_works, end_fails));
+        let (kind, detail) = job_detail(doc.end_page().unwrap_err());
+        assert_eq!(kind, (77, JobOutcome::CancelFailed));
+        assert!(
+            detail.contains("finishing a page"),
+            "original error kept: {detail}"
+        );
+        assert!(detail.contains("cancelling it failed"), "{detail}");
+        drop(doc);
+        assert_eq!(ABORTS.with(Cell::get), 1, "Drop does not abort again");
+    }
+
+    #[test]
+    fn a_failed_page_with_a_working_cancel_is_cancelled() {
+        let mut doc = fake(State::InPage, calls(abort_works, end_works, end_fails));
+        let (kind, detail) = job_detail(doc.end_page().unwrap_err());
+        assert_eq!(kind, (77, JobOutcome::Cancelled));
+        assert!(
+            detail.contains("finishing a page"),
+            "original error kept: {detail}"
+        );
+        assert_eq!(ABORTS.with(Cell::get), 1);
+    }
+
+    #[test]
+    fn a_failed_end_doc_is_unknown_and_never_aborted() {
+        let doc = fake(State::Between, calls(abort_works, end_fails, end_works));
+        let (id, outcome) = job_outcome(doc.finish().unwrap_err());
+        assert_eq!((id, outcome), (77, JobOutcome::Unknown));
+        assert_eq!(ENDS.with(Cell::get), 1);
+        assert_eq!(ABORTS.with(Cell::get), 0, "neither finish nor Drop aborts");
+    }
+
+    #[test]
+    fn dropping_a_live_job_aborts_it_once() {
+        let doc = fake(State::Between, calls(abort_works, end_works, end_works));
+        drop(doc);
+        assert_eq!(ABORTS.with(Cell::get), 1);
+        assert_eq!(ENDS.with(Cell::get), 0);
+    }
+
+    #[test]
+    fn a_finished_job_is_not_aborted_on_drop() {
+        let doc = fake(State::Between, calls(abort_works, end_works, end_works));
+        doc.finish().unwrap();
+        assert_eq!(ABORTS.with(Cell::get), 0);
+    }
 
     /// A streamed job through Windows' "Microsoft Print to PDF" driver, written to a file: a page
     /// of pixel bands, then a landscape page holding a metafile (needs that printer; run by hand,
