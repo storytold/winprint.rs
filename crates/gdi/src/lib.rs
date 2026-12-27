@@ -15,9 +15,14 @@
 #[allow(unsafe_code)]
 mod windows;
 
+mod document;
+
+pub use document::{Document, DocumentJob, MAX_IMAGE_BYTES, MAX_METAFILE_BYTES};
+
 use std::fmt;
 
 /// Why a printing call failed.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PrintError {
     /// Not on Windows.
@@ -26,6 +31,26 @@ pub enum PrintError {
     Invalid(String),
     /// A Win32 call failed.
     System(String),
+    /// A started print job failed. `outcome` says what is known of the job; `id` is the spooler's
+    /// job number, to look it up in the queue.
+    Job {
+        id: u32,
+        outcome: JobOutcome,
+        /// What went wrong, and for a failed cancellation also why that failed.
+        detail: String,
+    },
+}
+
+/// What is known of a print job after it failed.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobOutcome {
+    /// The system accepted the cancellation. A driver that writes a file may leave a partial one.
+    Cancelled,
+    /// Cancelling failed; the job may still print, in whole or in part.
+    CancelFailed,
+    /// Ending the job failed; it may or may not have been sent. A retry can print twice.
+    Unknown,
 }
 
 impl fmt::Display for PrintError {
@@ -33,6 +58,21 @@ impl fmt::Display for PrintError {
         match self {
             PrintError::Unsupported => f.write_str("printing to a printer needs Windows here"),
             PrintError::Invalid(m) | PrintError::System(m) => f.write_str(m),
+            PrintError::Job {
+                id,
+                outcome,
+                detail,
+            } => match outcome {
+                JobOutcome::Cancelled => write!(f, "{detail}; print job {id} was cancelled"),
+                JobOutcome::CancelFailed => write!(
+                    f,
+                    "{detail}; print job {id} may still print: check the print queue before retrying"
+                ),
+                JobOutcome::Unknown => write!(
+                    f,
+                    "{detail}; print job {id} may or may not have been sent: check the print queue before retrying"
+                ),
+            },
         }
     }
 }
