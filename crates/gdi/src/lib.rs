@@ -15,9 +15,14 @@
 #[allow(unsafe_code)]
 mod windows;
 
+mod document;
+
+pub use document::{Document, DocumentJob, MAX_PAGE_BYTES};
+
 use std::fmt;
 
 /// Why a printing call failed.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PrintError {
     /// Not on Windows.
@@ -26,6 +31,27 @@ pub enum PrintError {
     Invalid(String),
     /// A Win32 call failed.
     System(String),
+    /// A started print job failed.
+    Job {
+        /// The spooler's job number, to look it up in the queue.
+        id: u32,
+        /// What is known of the job.
+        outcome: JobOutcome,
+        /// What went wrong, and for a failed cancellation also why that failed.
+        detail: String,
+    },
+}
+
+/// What is known of a print job after it failed.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobOutcome {
+    /// The system accepted the cancellation. A driver that writes a file may leave a partial one.
+    Cancelled,
+    /// Cancelling failed; the job may still print, in whole or in part.
+    CancelFailed,
+    /// Ending the job failed; it may or may not have been sent. A retry can print twice.
+    Unknown,
 }
 
 impl fmt::Display for PrintError {
@@ -33,6 +59,21 @@ impl fmt::Display for PrintError {
         match self {
             PrintError::Unsupported => f.write_str("printing to a printer needs Windows here"),
             PrintError::Invalid(m) | PrintError::System(m) => f.write_str(m),
+            PrintError::Job {
+                id,
+                outcome,
+                detail,
+            } => match outcome {
+                JobOutcome::Cancelled => write!(f, "{detail}; print job {id} was cancelled"),
+                JobOutcome::CancelFailed => write!(
+                    f,
+                    "{detail}; print job {id} may still print: check the print queue before retrying"
+                ),
+                JobOutcome::Unknown => write!(
+                    f,
+                    "{detail}; print job {id} may or may not have been sent: check the print queue before retrying"
+                ),
+            },
         }
     }
 }
@@ -223,14 +264,16 @@ impl Primitive {
         if !self.width.is_finite() || self.width <= 0.0 || self.width > 72.0 {
             return false;
         }
+        // False for NaN too.
+        let in_range = |v: &f64| v.abs() <= document::MAX_POINTS;
         match self.shape {
             Shape::Line {
                 from: (x, y),
                 to: (u, v),
-            } => [x, y, u, v].iter().all(|v| v.is_finite()),
+            } => [x, y, u, v].iter().all(in_range),
             Shape::Ellipse {
                 bounds: (x, y, w, h),
-            } => [x, y, w, h].iter().all(|v| v.is_finite()) && w > 0.0 && h > 0.0,
+            } => [x, y, w, h].iter().all(in_range) && w > 0.0 && h > 0.0,
         }
     }
 }
@@ -266,13 +309,16 @@ pub struct Printed {
     pub dpi: (u32, u32),
 }
 
+const DEVICE_RECT_LIMIT: i32 = 100_000_000;
+
 /// Maps an image box in points (origin top-left of the sheet) to device pixels (origin at the
 /// printable area's corner, as GDI draws).
 pub fn device_rect(page: &Page, rect: (f64, f64, f64, f64)) -> (i32, i32, i32, i32) {
     let (dx, dy) = (f64::from(page.dpi.0) / 72.0, f64::from(page.dpi.1) / 72.0);
     let px = |v: f64| {
         if v.is_finite() {
-            v.round().clamp(-1e8, 1e8) as i32
+            let limit = f64::from(DEVICE_RECT_LIMIT);
+            v.round().clamp(-limit, limit) as i32
         } else {
             0
         }
@@ -338,6 +384,47 @@ pub fn user_settings(printer: &str) -> Result<DevMode> {
     #[cfg(not(windows))]
     {
         let _ = printer;
+        Err(PrintError::Unsupported)
+    }
+}
+
+/// A paper a printer's driver offers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Paper {
+    /// The number that selects it in a DEVMODE's `dmPaperSize`.
+    pub number: i16,
+    /// The width and height of the upright paper in tenths of a millimeter, as the driver states
+    /// them. Not positive for a size that the caller has to give.
+    pub size: (i32, i32),
+}
+
+/// The papers `printer`'s driver offers, in its order.
+pub fn papers(printer: &str) -> Result<Vec<Paper>> {
+    #[cfg(windows)]
+    {
+        windows::papers(printer)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = printer;
+        Err(PrintError::Unsupported)
+    }
+}
+
+/// `settings` as the printer's driver completes them (`DocumentProperties` without a dialog). The
+/// driver can change a value it does not support, so a caller that needs one checks it in the
+/// answer before it starts a job. [`Document::start`] has the driver complete a job's settings
+/// again, and with [`DocumentJob::manual_copies`] it first asks for one uncollated copy.
+pub fn merged_settings(printer: &str, settings: &DevMode) -> Result<DevMode> {
+    #[cfg(windows)]
+    {
+        windows::properties(printer, Some(settings), None, false)?.ok_or_else(|| {
+            PrintError::Invalid(format!("printer “{printer}” refused these settings"))
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (printer, settings);
         Err(PrintError::Unsupported)
     }
 }
@@ -860,6 +947,13 @@ mod tests {
             },
             Shape::Ellipse {
                 bounds: (0.0, 0.0, -1.0, 1.0),
+            },
+            Shape::Line {
+                from: (0.0, 0.0),
+                to: (f64::MAX, 1.0),
+            },
+            Shape::Ellipse {
+                bounds: (0.0, 0.0, f64::MAX, 1.0),
             },
         ] {
             let primitives = [Primitive {

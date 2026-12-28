@@ -18,13 +18,19 @@ use windows_sys::Win32::Graphics::Printing::{
     OpenPrinterW, PRINTER_ENUM_CONNECTIONS, PRINTER_ENUM_LOCAL, PRINTER_HANDLE, PRINTER_INFO_4W,
     PRINTER_INFO_9W,
 };
-use windows_sys::Win32::Storage::Xps::{AbortDoc, DOCINFOW, EndDoc, EndPage, StartDocW, StartPage};
+use windows_sys::Win32::Storage::Xps::{
+    AbortDoc, DC_PAPERS, DC_PAPERSIZE, DOCINFOW, DeviceCapabilitiesW, EndDoc, EndPage,
+    PRINTER_DEVICE_CAPABILITIES, StartDocW, StartPage,
+};
 use windows_sys::Win32::UI::ColorSystem::{ICM_DONE_OUTSIDEDC, ICM_OFF, SetICMMode};
 
+use crate::document::{check_device_rect, touches_page};
 use crate::{
-    ColorPolicy, DevMode, Job, Page, Primitive, PrintError, Printed, Printer, Result, RgbImage,
-    Shape,
+    ColorPolicy, DevMode, Job, Page, Paper, Primitive, PrintError, Printed, Printer, Result,
+    RgbImage, Shape,
 };
+
+pub mod document;
 
 const IDOK: i32 = 1;
 const IDCANCEL: i32 = 2;
@@ -157,7 +163,7 @@ impl Drop for OpenPrinter {
 /// There is deliberately no check of the printer name stored in the settings: Windows keeps only
 /// 31 characters of it, and drivers fill it differently, so a long queue name ("Sublimation -
 /// EPSON ET-18100 Series") failed such a check and the settings were silently dropped. The driver
-/// itself validates them instead (see [`Dc::create`]).
+/// itself validates them instead (see [`Dc::create_with_settings`]).
 fn aligned_copy(settings: &DevMode) -> Vec<u64> {
     let b = settings.as_bytes();
     let mut buf = aligned(b.len());
@@ -263,44 +269,60 @@ struct Dc(HDC);
 
 impl Dc {
     fn create(printer: &str, settings: Option<&DevMode>, manual_copies: bool) -> Result<Self> {
-        let name = wide(printer)?;
-        let normalized = if manual_copies {
-            let defaults = match settings {
-                Some(s) => s.clone(),
-                None => properties(printer, None, None, false)?.ok_or_else(|| {
+        if settings.is_none() && !manual_copies {
+            return Self::open(printer, None);
+        }
+        Self::create_with_settings(printer, settings, manual_copies).map(|(dc, _)| dc)
+    }
+
+    fn create_with_settings(
+        printer: &str,
+        settings: Option<&DevMode>,
+        manual_copies: bool,
+    ) -> Result<(Self, DevMode)> {
+        let defaults;
+        let settings = match settings {
+            Some(settings) => settings,
+            None => {
+                defaults = properties(printer, None, None, false)?.ok_or_else(|| {
                     PrintError::Invalid("the printer refused its default settings".into())
-                })?,
-            };
-            Some(defaults.for_manual_copies()?)
+                })?;
+                &defaults
+            }
+        };
+        let normalized = if manual_copies {
+            Some(settings.for_manual_copies()?)
         } else {
             None
         };
-        let settings = normalized.as_ref().or(settings);
-        // The driver validates and completes the settings first (DM_IN_BUFFER | DM_OUT_BUFFER, no
-        // dialog). If it refuses them, that is an error: never print on the defaults instead.
-        let merged = match settings {
-            Some(s) => Some(properties(printer, Some(s), None, false)?.ok_or_else(|| {
-                PrintError::Invalid(format!(
-                    "printer “{printer}” refused these settings; choose Print Settings… again"
-                ))
-            })?),
-            None => None,
-        };
+        let settings = normalized.as_ref().unwrap_or(settings);
+        // The driver validates and completes the settings without displaying a dialog.
+        let merged = properties(printer, Some(settings), None, false)?.ok_or_else(|| {
+            PrintError::Invalid(format!(
+                "printer “{printer}” refused these settings; choose Print Settings… again"
+            ))
+        })?;
         #[cfg(test)]
-        if manual_copies && let Some(dm) = &merged {
+        if manual_copies {
             eprintln!(
                 "validated driver copy fields: flags={:?} copies={:?} collate={:?}",
-                dm.as_bytes().get(72..76),
-                dm.as_bytes().get(86..88),
-                dm.as_bytes().get(100..102)
+                merged.as_bytes().get(72..76),
+                merged.as_bytes().get(86..88),
+                merged.as_bytes().get(100..102)
             );
         }
-        if manual_copies && !merged.as_ref().is_some_and(DevMode::has_manual_copies) {
+        if manual_copies && !merged.has_manual_copies() {
             return Err(PrintError::Invalid(
                 "the driver refused single-copy settings; no print job was sent".into(),
             ));
         }
-        let dm = merged.as_ref().map(aligned_copy);
+        let dc = Self::open(printer, Some(&merged))?;
+        Ok((dc, merged))
+    }
+
+    fn open(printer: &str, settings: Option<&DevMode>) -> Result<Self> {
+        let name = wide(printer)?;
+        let dm = settings.map(aligned_copy);
         let dmp: *const DEVMODEW = dm.as_ref().map_or(null(), |b| b.as_ptr().cast());
         // SAFETY: `name` is NUL-terminated; `dmp` is null or aligned settings from this
         // printer's driver, alive for the call.
@@ -348,22 +370,88 @@ impl Drop for Dc {
     }
 }
 
+/// The most papers read from one driver.
+const MAX_PAPERS: usize = 4096;
+
+/// Asks a driver for a list it writes into `out`, or for the list's length when `out` is `None`.
+/// Only a buffer [`papers`] made for `what` may be given.
+fn capability(name: &[u16], what: PRINTER_DEVICE_CAPABILITIES, out: Option<&mut [u64]>) -> i32 {
+    let out = out.map_or(null_mut(), <[u64]>::as_mut_ptr);
+    // SAFETY: `name` is NUL-terminated, the settings may be null, and `out` is null (which asks
+    // for the length) or an aligned buffer with more room than the length the driver gave.
+    unsafe { DeviceCapabilitiesW(name.as_ptr(), null(), what, out.cast(), null()) }
+}
+
+pub fn papers(printer: &str) -> Result<Vec<Paper>> {
+    let name = wide(printer)?;
+    read_papers(printer, |what, out| capability(&name, what, out))
+}
+
+/// [`papers`] through `capability`, which writes the list it is asked for or gives its length.
+fn read_papers(
+    printer: &str,
+    capability: impl Fn(PRINTER_DEVICE_CAPABILITIES, Option<&mut [u64]>) -> i32,
+) -> Result<Vec<Paper>> {
+    let list = |what, size: usize| -> Result<Vec<u8>> {
+        let counted = |count: i32| match usize::try_from(count) {
+            Ok(count) if count <= MAX_PAPERS => Ok(count),
+            Ok(_) => Err(PrintError::Invalid(format!(
+                "printer “{printer}” lists too many papers"
+            ))),
+            Err(_) => Err(last_error(&format!(
+                "reading the papers of printer “{printer}”"
+            ))),
+        };
+        counted(capability(what, None))?;
+        // DeviceCapabilities is not told how long the buffer is. It has room for twice the longest
+        // list read here, whatever the length just given, for a list that grows meanwhile.
+        let mut buf = aligned(2 * MAX_PAPERS * size);
+        let count = counted(capability(what, Some(&mut buf)))?;
+        Ok(bytes_of(&buf, count * size))
+    };
+    let numbers = list(DC_PAPERS, 2)?;
+    let sizes = list(DC_PAPERSIZE, 8)?;
+    let numbers = numbers.as_chunks::<2>().0;
+    let sizes = sizes.as_chunks::<8>().0;
+    if numbers.len() != sizes.len() {
+        return Err(PrintError::Invalid(format!(
+            "printer “{printer}” lists its papers inconsistently"
+        )));
+    }
+    Ok(numbers
+        .iter()
+        .zip(sizes)
+        .map(|(&number, &[a, b, c, d, e, f, g, h])| Paper {
+            number: i16::from_le_bytes(number),
+            size: (
+                i32::from_le_bytes([a, b, c, d]),
+                i32::from_le_bytes([e, f, g, h]),
+            ),
+        })
+        .collect())
+}
+
 pub fn page(printer: &str, settings: Option<&DevMode>) -> Result<Page> {
     Dc::create(printer, settings, false)?.page()
+}
+
+/// The bytes of one row, padded to 4, and of the whole DIB [`dib`] makes of `image`.
+fn dib_size(image: &RgbImage<'_>) -> Result<(usize, usize)> {
+    let stride = (image.width as usize)
+        .checked_mul(3)
+        .and_then(|row| row.checked_next_multiple_of(4))
+        .ok_or_else(|| PrintError::Invalid("image too large".into()))?;
+    let total = stride
+        .checked_mul(image.height as usize)
+        .filter(|t| *t <= i32::MAX as usize)
+        .ok_or_else(|| PrintError::Invalid("image too large to print in one piece".into()))?;
+    Ok((stride, total))
 }
 
 /// RGB rows top-down → a bottom-up 24-bit DIB (BGR, rows padded to 4 bytes).
 fn dib(image: &RgbImage<'_>) -> Result<(BITMAPINFO, Vec<u8>)> {
     let (w, h) = (image.width as usize, image.height as usize);
-    let stride = (w
-        .checked_mul(3)
-        .ok_or_else(|| PrintError::Invalid("image too large".into()))?
-        + 3)
-        & !3;
-    let total = stride
-        .checked_mul(h)
-        .filter(|t| *t <= i32::MAX as usize)
-        .ok_or_else(|| PrintError::Invalid("image too large to print in one piece".into()))?;
+    let (stride, total) = dib_size(image)?;
     let mut bits = vec![0u8; total];
     for (y, src) in image.data.chunks_exact(w * 3).enumerate() {
         let start = (h - 1 - y) * stride;
@@ -478,6 +566,9 @@ pub fn print(job: &Job<'_>, pages: &[crate::PagePicture<'_, '_>]) -> Result<Prin
     }
     let dc = Dc::create(job.printer, job.settings, true)?;
     let page = dc.page()?;
+    for (_, rect) in pages {
+        check_device_rect(crate::device_rect(&page, *rect))?;
+    }
     let mut last = (0, 0, 0, 0);
     let title = wide(job.title)?;
     let output = job.output_file.map(wide).transpose()?;
@@ -504,15 +595,20 @@ pub fn print(job: &Job<'_>, pages: &[crate::PagePicture<'_, '_>]) -> Result<Prin
     };
     set_color_mode()?;
     // SAFETY: `info` and the strings it points to live until EndDoc/AbortDoc below.
-    if unsafe { StartDocW(dc.0, &info) } <= 0 {
+    let id = unsafe { StartDocW(dc.0, &info) };
+    let Some(id) = u32::try_from(id).ok().filter(|&id| id > 0) else {
         return Err(last_error("starting the print job"));
-    }
-    let fail = |what: &str| {
-        let e = last_error(what);
-        // SAFETY: the job was started on this DC.
-        unsafe { AbortDoc(dc.0) };
-        e
     };
+    let abort = |error: PrintError| {
+        // SAFETY: the job was started on this DC.
+        let cancel = if unsafe { AbortDoc(dc.0) } > 0 {
+            Ok(())
+        } else {
+            Err(last_error("cancelling the print job"))
+        };
+        crate::document::job_failure(id, &error, Some(cancel))
+    };
+    let fail = |what: &str| abort(last_error(what));
     let mut converted = crate::ConvertedPages::new(
         pages.len(),
         job.copies,
@@ -527,61 +623,56 @@ pub fn print(job: &Job<'_>, pages: &[crate::PagePicture<'_, '_>]) -> Result<Prin
         last = (x, y, w, h);
         let (bmi, bits) = match converted.get(index, || dib(image)) {
             Ok(d) => d,
-            Err(error) => {
-                // SAFETY: the job was started on this DC.
-                unsafe { AbortDoc(dc.0) };
-                return Err(error);
-            }
+            Err(error) => return Err(abort(error)),
         };
         // SAFETY: inside a started document on a valid DC.
         if unsafe { StartPage(dc.0) } <= 0 {
             return Err(fail("starting a page"));
         }
-        // A picture already at the device's pixels is copied as it is; a scaled one is resampled
-        // with halftoning (which needs the brush origin reset). Set per page: StartPage may reset
-        // the DC's state.
+        // A picture at device resolution is copied pixel for pixel. Halftoning resamples a
+        // scaled picture and requires a brush origin reset. StartPage can reset the DC state.
         let mode = if crate::is_device_size(image, (w, h)) {
             COLORONCOLOR
         } else {
             HALFTONE
         };
         // SAFETY: a valid page DC and a documented stretch mode.
-        unsafe {
-            SetStretchBltMode(dc.0, mode);
-            SetBrushOrgEx(dc.0, 0, 0, null_mut());
+        let ready = unsafe {
+            SetStretchBltMode(dc.0, mode) != 0 && SetBrushOrgEx(dc.0, 0, 0, null_mut()) != 0
+        };
+        if !ready {
+            return Err(fail("setting how the image is scaled"));
         }
         // StartPage saves/restores DC state. Reapply the policy for each page, before pixels.
         if let Err(error) = set_color_mode() {
-            // SAFETY: this DC owns the document started above.
-            unsafe { AbortDoc(dc.0) };
-            return Err(error);
+            return Err(abort(error));
         }
-        // SAFETY: `bits` is a bottom-up DIB exactly as `bmi` describes (24-bit, padded rows,
-        // `biSizeImage` bytes); the source rectangle is the whole image.
-        let lines = unsafe {
-            StretchDIBits(
-                dc.0,
-                x,
-                y,
-                w,
-                h,
-                0,
-                0,
-                image.width as i32,
-                image.height as i32,
-                bits.as_ptr().cast(),
-                bmi,
-                DIB_RGB_COLORS,
-                SRCCOPY,
-            )
-        };
-        if lines <= 0 {
-            return Err(fail("sending the image to the printer"));
+        if touches_page(&page, last) {
+            // SAFETY: `bits` is a bottom-up DIB exactly as `bmi` describes (24-bit, padded rows,
+            // `biSizeImage` bytes); the source rectangle is the whole image.
+            let lines = unsafe {
+                StretchDIBits(
+                    dc.0,
+                    x,
+                    y,
+                    w,
+                    h,
+                    0,
+                    0,
+                    image.width as i32,
+                    image.height as i32,
+                    bits.as_ptr().cast(),
+                    bmi,
+                    DIB_RGB_COLORS,
+                    SRCCOPY,
+                )
+            };
+            if lines <= 0 {
+                return Err(fail("sending the image to the printer"));
+            }
         }
         if let Err(error) = draw_primitives(dc.0, job.primitives, &page) {
-            // SAFETY: this DC owns the started document.
-            unsafe { AbortDoc(dc.0) };
-            return Err(error);
+            return Err(abort(error));
         }
         // SAFETY: closes the page started above.
         if unsafe { EndPage(dc.0) } <= 0 {
@@ -590,7 +681,8 @@ pub fn print(job: &Job<'_>, pages: &[crate::PagePicture<'_, '_>]) -> Result<Prin
     }
     // SAFETY: closes the document started above.
     if unsafe { EndDoc(dc.0) } <= 0 {
-        return Err(last_error("finishing the print job"));
+        let error = last_error("finishing the print job");
+        return Err(crate::document::job_failure(id, &error, None));
     }
     Ok(Printed {
         device_rect: last,
@@ -618,6 +710,39 @@ mod tests {
         // First stored row is the bottom one: blue, white.
         assert_eq!(&bits[0..6], &[255, 0, 0, 255, 255, 255]);
         assert_eq!(&bits[8..14], &[0, 0, 255, 0, 255, 0]);
+    }
+
+    #[test]
+    fn a_drivers_papers_are_read_or_refused_whole() {
+        // Letter and a wide 16 by 12 inch paper with a number of the driver's own.
+        let numbers = 1u64 | 300 << 16;
+        let sizes = [2159u64 | 2794 << 32, 4064 | 3048 << 32];
+        let driver = |counts: [i32; 2], filled: [i32; 2]| {
+            move |what, out: Option<&mut [u64]>| {
+                let list = usize::from(what == DC_PAPERSIZE);
+                let Some(out) = out else { return counts[list] };
+                if list == 0 {
+                    out[0] = numbers;
+                } else {
+                    out[..2].copy_from_slice(&sizes);
+                }
+                filled[list]
+            }
+        };
+        let papers = read_papers("x", driver([2, 2], [2, 2])).unwrap();
+        let expected = [(1, (2159, 2794)), (300, (4064, 3048))];
+        assert_eq!(
+            papers,
+            expected.map(|(number, size)| Paper { number, size })
+        );
+        assert_eq!(read_papers("x", driver([0, 0], [0, 0])), Ok(vec![]));
+
+        let refused = |counts, filled| read_papers("x", driver(counts, filled)).unwrap_err();
+        assert!(matches!(refused([-1, 2], [2, 2]), PrintError::System(_)));
+        assert!(matches!(refused([2, 2], [2, -1]), PrintError::System(_)));
+        for (counts, filled) in [([5000, 2], [2, 2]), ([2, 2], [5000, 2]), ([2, 2], [2, 1])] {
+            assert!(matches!(refused(counts, filled), PrintError::Invalid(_)));
+        }
     }
 
     #[test]
@@ -657,6 +782,16 @@ mod tests {
             "A3, not the default: {:?}",
             pg.paper
         );
+        let listed = crate::papers(printer).unwrap();
+        assert!(
+            listed.contains(&Paper {
+                number: 8,
+                size: (2970, 4200)
+            }),
+            "{listed:?}"
+        );
+        let merged = crate::merged_settings(printer, &a3).unwrap();
+        assert_eq!(merged.as_bytes()[78..80], 8i16.to_le_bytes());
         // Landscape (dmOrientation = 2, DM_ORIENTATION = 1): the page comes back wide.
         let mut b = a3.as_bytes().to_vec();
         b[76..78].copy_from_slice(&2i16.to_le_bytes());
