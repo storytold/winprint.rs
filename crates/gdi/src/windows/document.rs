@@ -12,8 +12,8 @@ use windows_sys::Win32::Graphics::Gdi::{
 use windows_sys::Win32::Storage::Xps::{AbortDoc, DOCINFOW, EndDoc, EndPage, StartDocW, StartPage};
 use windows_sys::Win32::UI::ColorSystem::{ICM_DONE_OUTSIDEDC, ICM_MODE, ICM_OFF, SetICMMode};
 
-use super::{Dc, aligned_copy, dib, last_error, properties, wide};
-use crate::document::{check_device_rect, job_failure, page_settings};
+use super::{Dc, aligned_copy, dib, dib_size, last_error, properties, wide};
+use crate::document::{check_device_rect, job_failure, page_bytes, page_settings, touches_page};
 use crate::{ColorPolicy, DevMode, DocumentJob, JobOutcome, Page, PrintError, Result, RgbImage};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -48,6 +48,8 @@ pub struct Doc {
     dc: Dc,
     job_id: u32,
     page: Page,
+    /// The bytes drawn on the page that is open.
+    page_bytes: usize,
     state: State,
     color_mode: ICM_MODE,
     manual_copies: bool,
@@ -59,11 +61,15 @@ fn closed() -> PrintError {
 }
 
 impl Doc {
-    pub fn start(job: &DocumentJob<'_>) -> Result<Self> {
-        let dc = Dc::create(job.printer, job.settings, job.manual_copies)?;
-        let page = dc.page()?;
+    pub fn start_checked(
+        job: &DocumentJob<'_>,
+        check: impl FnOnce(&DevMode, &Page) -> Result<()>,
+    ) -> Result<Self> {
         let title = wide(job.title)?;
         let output = job.output_file.map(wide).transpose()?;
+        let (dc, settings) =
+            Dc::create_with_settings(job.printer, job.settings, job.manual_copies)?;
+        let page = dc.page()?;
         let info = DOCINFOW {
             cbSize: std::mem::size_of::<DOCINFOW>() as i32,
             lpszDocName: title.as_ptr(),
@@ -75,6 +81,7 @@ impl Doc {
             ColorPolicy::DriverManaged => ICM_OFF,
             ColorPolicy::ApplicationManaged | ColorPolicy::Unmanaged => ICM_DONE_OUTSIDEDC,
         };
+        check(&settings, &page)?;
         // SAFETY: `info` and the strings it points to are alive for the call; StartDoc copies them.
         let job_id = unsafe { StartDocW(dc.0, &info) };
         let Some(job_id) = u32::try_from(job_id).ok().filter(|&id| id > 0) else {
@@ -85,6 +92,7 @@ impl Doc {
             dc,
             job_id,
             page,
+            page_bytes: 0,
             state: State::Between,
             color_mode,
             manual_copies: job.manual_copies,
@@ -149,7 +157,10 @@ impl Doc {
             State::Closed => return Err(closed()),
         }
         if let Some(settings) = settings {
-            self.reset(settings).map_err(|e| self.abort(e))?;
+            let merged = page_settings(&self.printer, settings, self.manual_copies, |s| {
+                properties(&self.printer, Some(s), None, false)
+            })?;
+            self.reset(&merged).map_err(|e| self.abort(e))?;
         }
         // SAFETY: inside a started document on a valid DC, between pages.
         if unsafe { StartPage(self.dc.0) } <= 0 {
@@ -157,6 +168,7 @@ impl Doc {
             return Err(self.abort(e));
         }
         self.state = State::InPage;
+        self.page_bytes = 0;
         // StartPage may reset the DC's state: the color policy is set for every page.
         // SAFETY: a valid printer DC and a documented SetICMMode value.
         if unsafe { SetICMMode(self.dc.0, self.color_mode) } == 0 {
@@ -166,12 +178,9 @@ impl Doc {
         Ok(self.page)
     }
 
-    /// New settings from the next page on, validated by the driver like the job's own.
+    /// Applies driver-validated settings and reads the updated page geometry.
     fn reset(&mut self, settings: &DevMode) -> Result<()> {
-        let merged = page_settings(&self.printer, settings, self.manual_copies, |s| {
-            properties(&self.printer, Some(s), None, false)
-        })?;
-        let buf = aligned_copy(&merged);
+        let buf = aligned_copy(settings);
         // SAFETY: a valid printer DC between pages; `buf` is aligned settings from this printer's
         // driver, alive for the call.
         let hdc = unsafe { ResetDCW(self.dc.0, buf.as_ptr().cast::<DEVMODEW>()) };
@@ -183,18 +192,27 @@ impl Doc {
     }
 
     fn stretch(&mut self, image: &RgbImage<'_>, dest: (i32, i32, i32, i32)) -> Result<()> {
+        if !touches_page(&self.page, dest) {
+            return Ok(());
+        }
         let (x, y, w, h) = dest;
         // A caller's image the job can't hold fails this call only; the job goes on.
+        let used = page_bytes(self.page_bytes, dib_size(image)?.1)?;
         let (bmi, bits) = dib(image)?;
+        self.page_bytes = used;
         let mode = if crate::is_device_size(image, (w, h)) {
             COLORONCOLOR
         } else {
             HALFTONE
         };
         // SAFETY: a valid page DC and a documented stretch mode; halftoning needs the brush origin.
-        unsafe {
-            SetStretchBltMode(self.dc.0, mode);
-            SetBrushOrgEx(self.dc.0, 0, 0, null_mut());
+        let ready = unsafe {
+            SetStretchBltMode(self.dc.0, mode) != 0
+                && SetBrushOrgEx(self.dc.0, 0, 0, null_mut()) != 0
+        };
+        if !ready {
+            let e = last_error("setting how the image is scaled");
+            return Err(self.abort(e));
         }
         // SAFETY: `bits` is a bottom-up DIB exactly as `bmi` describes; the source rectangle is
         // the whole image.
@@ -230,7 +248,8 @@ impl Doc {
 
     pub fn draw_pixels(&mut self, image: &RgbImage<'_>, at: (i32, i32)) -> Result<()> {
         self.in_page()?;
-        self.stretch(image, (at.0, at.1, image.width as i32, image.height as i32))
+        let dest = (at.0, at.1, image.width as i32, image.height as i32);
+        self.stretch(image, check_device_rect(dest)?)
     }
 
     pub fn play_metafile(&mut self, emf: &[u8], rect: (f64, f64, f64, f64)) -> Result<()> {
@@ -245,12 +264,15 @@ impl Doc {
         let Ok(len) = u32::try_from(emf.len()) else {
             return Err(PrintError::Invalid("the page picture is too large".into()));
         };
-        // SAFETY: `emf` is `len` readable bytes holding a checked EMF header; the system copies them.
+        let used = page_bytes(self.page_bytes, emf.len())?;
+        // SAFETY: `emf` is `len` readable bytes holding a checked metafile; the system copies them.
         let handle = unsafe { SetEnhMetaFileBits(len, emf.as_ptr()) };
         if handle.is_null() {
-            let e = last_error("reading the page picture");
-            return Err(self.abort(e));
+            return Err(PrintError::Invalid(
+                "Windows could not read the page picture".into(),
+            ));
         }
+        self.page_bytes = used;
         // SAFETY: a valid page DC, the live metafile just made, and a rect alive for the call.
         let played = unsafe { PlayEnhMetaFile(self.dc.0, handle, &dest) } != 0;
         let error = (!played).then(|| last_error("drawing the page picture"));
@@ -302,11 +324,15 @@ impl Drop for Doc {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use std::cell::Cell;
+    use std::ptr::{null, null_mut};
 
     use super::{Calls, Doc, State};
     use crate::windows::Dc;
     use crate::{ColorPolicy, Document, DocumentJob, JobOutcome, Page, PrintError, RgbImage};
-    use windows_sys::Win32::Graphics::Gdi::HDC;
+    use windows_sys::Win32::Graphics::Gdi::{
+        CreateBitmap, CreateCompatibleDC, DeleteObject, GetPixel, HDC, PatBlt, SelectObject,
+        WHITENESS,
+    };
 
     thread_local! {
         static ABORTS: Cell<u32> = const { Cell::new(0) };
@@ -343,6 +369,7 @@ mod tests {
                 printable: (0.0, 0.0, 612.0, 792.0),
                 dpi: (300, 300),
             },
+            page_bytes: 0,
             state,
             color_mode: 0,
             manual_copies: false,
@@ -412,6 +439,60 @@ mod tests {
     }
 
     #[test]
+    fn finish_returns_the_open_pages_failure() {
+        let doc = fake(
+            State::InPage,
+            calls(
+                abort_works,
+                |_| panic!("EndDoc called after EndPage failed"),
+                end_fails,
+            ),
+        );
+        let (kind, detail) = job_detail(doc.finish().unwrap_err());
+        assert_eq!(kind, (77, JobOutcome::Cancelled));
+        assert!(detail.contains("finishing a page"), "{detail}");
+        assert_eq!(ABORTS.with(Cell::get), 1);
+        assert_eq!(ENDS.with(Cell::get), 1);
+    }
+
+    #[test]
+    fn rejected_page_settings_leave_the_job_between_pages() {
+        let mut doc = fake(State::Between, calls(abort_works, end_works, end_works));
+        doc.printer = "winprint has no queue of this name".into();
+        let settings = crate::document::tests::settings(0, 1, 0);
+        assert!(doc.begin_page(Some(&settings)).is_err());
+        assert!(doc.state == State::Between);
+        assert_eq!(ABORTS.with(Cell::get), 0);
+    }
+
+    #[test]
+    fn calls_in_the_wrong_page_state_leave_the_job_open() {
+        let mut doc = fake(State::Between, calls(abort_works, end_works, end_works));
+        let dot = RgbImage {
+            width: 1,
+            height: 1,
+            data: &[0; 3],
+        };
+        let rect = (0.0, 0.0, 1.0, 1.0);
+        let emf = crate::document::tests::emf_with_a_rectangle();
+        for result in [
+            doc.draw_image(&dot, rect),
+            doc.draw_pixels(&dot, (0, 0)),
+            doc.play_metafile(&emf, rect),
+            doc.end_page(),
+        ] {
+            assert!(matches!(result, Err(PrintError::Invalid(_))));
+        }
+        assert!(doc.state == State::Between);
+        assert_eq!((ABORTS.with(Cell::get), ENDS.with(Cell::get)), (0, 0));
+
+        let mut doc = fake(State::InPage, calls(abort_works, end_works, end_works));
+        assert!(matches!(doc.begin_page(None), Err(PrintError::Invalid(_))));
+        assert!(doc.state == State::InPage);
+        assert_eq!((ABORTS.with(Cell::get), ENDS.with(Cell::get)), (0, 0));
+    }
+
+    #[test]
     fn a_failed_end_doc_is_unknown_and_never_aborted() {
         let doc = fake(State::Between, calls(abort_works, end_fails, end_works));
         let (id, outcome) = job_outcome(doc.finish().unwrap_err());
@@ -426,6 +507,107 @@ mod tests {
         drop(doc);
         assert_eq!(ABORTS.with(Cell::get), 1);
         assert_eq!(ENDS.with(Cell::get), 0);
+    }
+
+    /// A page on a white bitmap of 100 by 60 pixels, one per point, in place of a printer's.
+    #[test]
+    fn a_metafile_and_an_image_are_drawn_where_the_page_places_them() {
+        let mut doc = fake(State::InPage, calls(abort_works, end_works, end_works));
+        // SAFETY: a memory DC, a bitmap selected into it, and a fill of that bitmap.
+        let bitmap = unsafe {
+            let dc = CreateCompatibleDC(null_mut());
+            let bitmap = CreateBitmap(100, 60, 1, 32, null());
+            assert!(!dc.is_null() && !bitmap.is_null());
+            SelectObject(dc, bitmap);
+            PatBlt(dc, 0, 0, 100, 60, WHITENESS);
+            doc.dc = Dc(dc);
+            bitmap
+        };
+        doc.page = Page {
+            paper: (100.0, 60.0),
+            printable: (0.0, 0.0, 100.0, 60.0),
+            dpi: (72, 72),
+        };
+        let emf = crate::document::tests::emf_with_a_rectangle();
+        doc.play_metafile(&emf, (20.0, 5.0, 60.0, 40.0)).unwrap();
+        let data = [0u8; 12];
+        let dots = RgbImage {
+            width: 2,
+            height: 2,
+            data: &data,
+        };
+        doc.draw_pixels(&dots, (4, 50)).unwrap();
+        // Outside the page nothing is drawn, and the job goes on.
+        doc.draw_pixels(&dots, (100, 50)).unwrap();
+        let far = doc.draw_pixels(&dots, (i32::MAX, 0));
+        assert!(matches!(far, Err(PrintError::Invalid(_))));
+        // A scaled image, and one too small to draw.
+        doc.draw_image(&dots, (86.0, 48.0, 8.0, 8.0)).unwrap();
+        let tiny = doc.draw_image(&dots, (86.0, 48.0, 0.1, 8.0));
+        assert!(matches!(tiny, Err(PrintError::Invalid(_))));
+        assert!(doc.state == State::InPage);
+        // SAFETY: reads a pixel of the bitmap in the live memory DC.
+        let black = |x, y| unsafe { GetPixel(doc.dc.0, x, y) } == 0;
+        let row: Vec<i32> = (0..100).filter(|&x| black(x, 25)).collect();
+        let near = |at: Option<&i32>, x: i32| at.is_some_and(|at| (at - x).abs() <= 1);
+        assert!(near(row.first(), 20) && near(row.last(), 80), "{row:?}");
+        assert!(row.len() <= 6, "an outline: {row:?}");
+        assert!(black(4, 50) && black(5, 51) && !black(6, 50));
+        assert!(black(86, 48) && black(93, 55) && !black(85, 48) && !black(94, 55));
+        drop(doc);
+        // SAFETY: the DC it was selected into is gone; it is deleted once.
+        unsafe { DeleteObject(bitmap) };
+    }
+
+    #[test]
+    fn a_failed_drawing_cancels_the_job_and_every_later_call_says_it_ended() {
+        let data = [0u8; 3];
+        let dot = RgbImage {
+            width: 1,
+            height: 1,
+            data: &data,
+        };
+        let failed = || {
+            // The null DC draws nothing.
+            let mut doc = fake(State::InPage, calls(abort_works, end_works, end_works));
+            let error = doc.draw_pixels(&dot, (0, 0)).unwrap_err();
+            assert_eq!(job_outcome(error), (77, JobOutcome::Cancelled));
+            doc
+        };
+        let mut doc = failed();
+        let ended = |result: Result<(), PrintError>| {
+            assert!(matches!(result, Err(PrintError::Invalid(m)) if m.contains("already ended")));
+        };
+        ended(doc.draw_pixels(&dot, (0, 0)));
+        ended(doc.draw_image(&dot, (0.0, 0.0, 9.0, 9.0)));
+        ended(doc.end_page());
+        ended(doc.begin_page(None).map(drop));
+        ended(doc.finish());
+        assert_eq!((ABORTS.with(Cell::get), ENDS.with(Cell::get)), (1, 0));
+        ended(failed().cancel());
+        assert_eq!(ABORTS.with(Cell::get), 1);
+    }
+
+    #[test]
+    fn a_page_over_its_bytes_refuses_the_drawing_and_stays_open() {
+        let mut doc = fake(State::InPage, calls(abort_works, end_works, end_works));
+        doc.page_bytes = crate::MAX_PAGE_BYTES - 3;
+        let data = [0u8; 3];
+        // Three bytes, four in the bitmap.
+        let dot = RgbImage {
+            width: 1,
+            height: 1,
+            data: &data,
+        };
+        let emf = crate::document::tests::emf_with_a_rectangle();
+        for refused in [
+            doc.draw_pixels(&dot, (0, 0)),
+            doc.play_metafile(&emf, (0.0, 0.0, 9.0, 9.0)),
+        ] {
+            assert!(matches!(refused, Err(PrintError::Invalid(_))));
+        }
+        assert!(doc.state == State::InPage);
+        assert_eq!(ABORTS.with(Cell::get), 0);
     }
 
     #[test]

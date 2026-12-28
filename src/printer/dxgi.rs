@@ -59,7 +59,11 @@ pub enum DxgiPrintContextError {
     /// Failed to initialize DirectX.
     #[error("Failed to initialize DirectX")]
     InitializeDirectX(#[source] windows::core::Error),
-    /// Failed to start job.
+    /// The system did not create the job's package target, or the factory that makes it. The
+    /// source error says why. No page was sent.
+    #[error("No XPS job could be created for the printer")]
+    NoPackageTarget(#[source] windows::core::Error),
+    /// The job's package target exists and the print control for it could not be created.
     #[error("Failed to start job")]
     FailedToStartJob(#[source] windows::core::Error),
     /// Stream not allocated.
@@ -123,6 +127,37 @@ pub fn raster_dpi_for(dpi: (u32, u32), xps_driver: Option<bool>) -> u32 {
     match xps_driver {
         Some(true) => dpi,
         Some(false) | None => dpi.min(GDI_DRIVER_MAX_RASTER_DPI),
+    }
+}
+
+/// The package target of a new job named `job_name` on the queue `printer`, with the factory that
+/// made it. The calling thread must have COM initialized.
+fn package_target(
+    printer: &OsStr,
+    job_name: &OsStr,
+    ticket_xml: &[u8],
+) -> Result<
+    (
+        IPrintDocumentPackageTargetFactory,
+        IPrintDocumentPackageTarget,
+    ),
+    DxgiPrintContextError,
+> {
+    unsafe {
+        let factory: IPrintDocumentPackageTargetFactory =
+            CoCreateInstance(&PrintDocumentPackageTargetFactory, None, CLSCTX_ALL)
+                .map_err(DxgiPrintContextError::NoPackageTarget)?;
+        let ticket =
+            SHCreateMemStream(Some(ticket_xml)).ok_or(DxgiPrintContextError::StreamNotAllocated)?;
+        let target = factory
+            .CreateDocumentPackageTargetForPrintJob(
+                PCWSTR(wchar::to_wide_chars(printer).as_ptr()),
+                PCWSTR(wchar::to_wide_chars(job_name).as_ptr()),
+                None,
+                &ticket,
+            )
+            .map_err(DxgiPrintContextError::NoPackageTarget)?;
+        Ok((factory, target))
     }
 }
 
@@ -253,19 +288,8 @@ impl DxgiPrintContext {
                 CoCreateInstance(&CLSID_WICImagingFactory2, None, CLSCTX_ALL)
                     .map_err(DxgiPrintContextError::InitializeDirectX)?;
 
-            let document_target_factory: IPrintDocumentPackageTargetFactory =
-                CoCreateInstance(&PrintDocumentPackageTargetFactory, None, CLSCTX_ALL)
-                    .map_err(DxgiPrintContextError::FailedToStartJob)?;
-            let print_ticket_stream = SHCreateMemStream(Some(options.get_xml()))
-                .ok_or(DxgiPrintContextError::StreamNotAllocated)?;
-            let document_target = document_target_factory
-                .CreateDocumentPackageTargetForPrintJob(
-                    PCWSTR(wchar::to_wide_chars(device.os_name()).as_ptr()),
-                    PCWSTR(wchar::to_wide_chars(job_name).as_ptr()),
-                    None,
-                    &print_ticket_stream,
-                )
-                .map_err(DxgiPrintContextError::FailedToStartJob)?;
+            let (document_target_factory, document_target) =
+                package_target(device.os_name(), job_name, options.get_xml())?;
             let print_control_options = D2D1_PRINT_CONTROL_PROPERTIES {
                 rasterDPI: raster_dpi_for(dpi, xps_driver) as f32,
                 fontSubset: font_subset,
@@ -352,10 +376,10 @@ impl Drop for DxgiPrintContext {
 #[cfg(test)]
 mod tests {
     use super::{
-        font_subset_for, raster_dpi_for, resolution, DxgiPrintContext, DxgiPrintContextError,
-        DEFAULT_DPI,
+        font_subset_for, package_target, raster_dpi_for, resolution, DxgiPrintContext,
+        DxgiPrintContextError, DEFAULT_DPI,
     };
-    use crate::{test_utils::null_device, ticket::PrintTicket};
+    use crate::{test_utils::null_device, ticket::PrintTicket, utils::com::ComInitializer};
     use std::cell::Cell;
     use std::ffi::OsStr;
     use windows::Win32::Graphics::Direct2D::{
@@ -398,6 +422,26 @@ mod tests {
         assert_eq!(calls.get(), 1);
         drop(context);
         assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn a_queue_without_a_package_target_is_told_from_a_job_that_failed() {
+        let device = null_device::thread_local();
+        let _com = ComInitializer::new();
+        let ticket = PrintTicket::default();
+        let job = OsStr::new("package target test");
+        let (_, target) = package_target(device.os_name(), job, ticket.get_xml()).unwrap();
+        let _ = unsafe { target.Cancel() };
+        let missing = package_target(
+            OsStr::new("winprint has no queue of this name"),
+            job,
+            ticket.get_xml(),
+        );
+        assert!(
+            matches!(missing, Err(DxgiPrintContextError::NoPackageTarget(_))),
+            "{:?}",
+            missing.err()
+        );
     }
 
     #[test]

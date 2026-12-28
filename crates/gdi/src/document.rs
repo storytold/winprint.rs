@@ -5,25 +5,42 @@
 
 use crate::{ColorPolicy, DevMode, JobOutcome, Page, PrintError, Result, RgbImage};
 
-/// The largest metafile one page plays.
-pub const MAX_METAFILE_BYTES: usize = 512 * 1024 * 1024;
-/// The largest image one call draws.
-pub const MAX_IMAGE_BYTES: usize = 512 * 1024 * 1024;
+/// The most bytes of pixels and metafiles one page takes. A page of about 350 MB in a spooled job
+/// can fail to print with no error
+/// (<https://learn.microsoft.com/windows/win32/api/wingdi/nf-wingdi-endpage>), so a draw call
+/// that would pass this is refused. The pixels of an image count as the bitmap the driver gets: 24
+/// bits each, every row padded to four bytes.
+pub const MAX_PAGE_BYTES: usize = 340_000_000;
 
-/// `EMR_HEADER` record type, the `" EMF"` signature, and the header's smallest size ([MS-EMF]
-/// 2.3.4.2).
+/// The largest coordinate or side of a drawing, in points (about 350 m).
+pub(crate) const MAX_POINTS: f64 = 1_000_000.0;
+
+/// Record types, the `" EMF"` signature, and the header's smallest size ([MS-EMF] 2.3.4.2).
 const EMR_HEADER: u32 = 1;
+const EMR_EOF: u32 = 14;
+/// `EMR_EOF`'s size without a palette ([MS-EMF] 2.3.4.1).
+const EMR_EOF_MIN: u32 = 20;
+const EMR_COMMENT: u32 = 70;
+/// The identifier `"EMF+"` of a comment that holds EMF+ records ([MS-EMF] 2.3.3.2).
+const EMF_PLUS_COMMENT: u32 = 0x2B46_4D45;
+/// The `EmfPlusHeader` record type; its flags' lowest bit says that the file also holds the
+/// picture as EMF records ([MS-EMFPLUS] 2.3.3.3).
+const EMF_PLUS_HEADER: u32 = 0x4001;
+const EMF_PLUS_DUAL: u32 = 0x0001_0000;
 const EMF_SIGNATURE: u32 = 0x464D_4520;
 const EMF_HEADER_MIN: usize = 88;
 
 /// How a [`Document`] is opened.
 pub struct DocumentJob<'a> {
+    /// The printer's name, as [`crate::printers`] lists it.
     pub printer: &'a str,
+    /// The settings to print with; `None` takes the printer's defaults.
     pub settings: Option<&'a DevMode>,
     /// The name in the print queue.
     pub title: &'a str,
     /// Print to this file instead of the device (drivers that write files, and tests).
     pub output_file: Option<&'a str>,
+    /// Who converts the colors of the drawings to the printer's.
     pub color_policy: ColorPolicy,
     /// The caller sends every copy as pages: the driver is told to make one copy, and a driver
     /// that refuses that fails the job before anything is sent.
@@ -43,15 +60,24 @@ impl Document {
     /// Opens the printer and starts the job. The driver validates `job.settings` first and a
     /// refusal is an error, never a job on the defaults.
     pub fn start(job: &DocumentJob<'_>) -> Result<Self> {
+        Self::start_checked(job, |_, _| Ok(()))
+    }
+
+    /// Opens the printer and passes the driver-completed settings used to create the device
+    /// context and its page to `check`. If `check` fails, returns its error without starting a job.
+    pub fn start_checked(
+        job: &DocumentJob<'_>,
+        check: impl FnOnce(&DevMode, &Page) -> Result<()>,
+    ) -> Result<Self> {
         #[cfg(windows)]
         {
             Ok(Self {
-                inner: crate::windows::document::Doc::start(job)?,
+                inner: crate::windows::document::Doc::start_checked(job, check)?,
             })
         }
         #[cfg(not(windows))]
         {
-            let _ = job;
+            let _ = (job, check);
             Err(PrintError::Unsupported)
         }
     }
@@ -78,7 +104,9 @@ impl Document {
     }
 
     /// Starts a page. `settings` (paper, orientation) replace the current ones from this page on;
-    /// the driver validates them first. Returns the sheet the page prints on.
+    /// the driver completes them first, and can change a value it does not support. Returns the
+    /// sheet the page prints on. [`crate::merged_settings`] shows beforehand how the driver
+    /// completes them; the driver is asked again here.
     pub fn begin_page(&mut self, settings: Option<&DevMode>) -> Result<Page> {
         #[cfg(windows)]
         {
@@ -93,6 +121,7 @@ impl Document {
 
     /// Draws `image` into `rect` (points from the sheet's top-left: x, y, width, height). An image
     /// at the rect's device pixels is copied as it is; a scaled one is resampled with halftoning.
+    /// An image wholly outside the printable area draws nothing.
     pub fn draw_image(&mut self, image: &RgbImage<'_>, rect: (f64, f64, f64, f64)) -> Result<()> {
         check_image(image)?;
         check_rect(rect)?;
@@ -143,9 +172,10 @@ impl Document {
         match self._never {}
     }
 
-    /// Cancels the job. A job an earlier failure already closed returns that failure's `Invalid`
-    /// error here, not a new outcome. `Err` means the cancellation itself failed ([`JobOutcome::CancelFailed`])
-    /// and the job may still print.
+    /// Cancels the job. [`PrintError::Job`] with [`JobOutcome::CancelFailed`] means that the system
+    /// refused and the job may still print. [`PrintError::Invalid`] means that an earlier failure
+    /// had already closed the job and nothing was done here: that failure's own error has the
+    /// job's outcome.
     pub fn cancel(self) -> Result<()> {
         #[cfg(windows)]
         {
@@ -202,7 +232,7 @@ pub(crate) fn check_image(image: &RgbImage<'_>) -> Result<()> {
     {
         return Err(PrintError::Invalid("nothing to print".into()));
     }
-    if image.data.len() > MAX_IMAGE_BYTES {
+    if image.data.len() > MAX_PAGE_BYTES {
         return Err(PrintError::Invalid(
             "print image exceeds supported limits".into(),
         ));
@@ -212,47 +242,105 @@ pub(crate) fn check_image(image: &RgbImage<'_>) -> Result<()> {
 
 pub(crate) fn check_rect(rect: (f64, f64, f64, f64)) -> Result<()> {
     let (x, y, w, h) = rect;
-    if [x, y, w, h].iter().all(|v| v.is_finite()) && w > 0.0 && h > 0.0 {
-        Ok(())
-    } else {
-        Err(PrintError::Invalid("the print size is empty".into()))
+    if ![x, y, w, h].iter().all(|v| v.is_finite()) || w <= 0.0 || h <= 0.0 {
+        return Err(PrintError::Invalid("the print size is empty".into()));
     }
+    // Device pixels are clamped far outside any page: a rect that reaches there would be drawn at
+    // another size.
+    if [x, y, w, h].iter().any(|v| v.abs() > MAX_POINTS) {
+        return Err(PrintError::Invalid("the print size is out of range".into()));
+    }
+    Ok(())
 }
 
-/// A destination of at least one device pixel each way. A rect that rounds to nothing is refused
-/// before any system call, so a caller's tiny rect fails that call and not the whole job.
+/// Checks that the destination fits within the device coordinate range and has at least one
+/// device pixel on each side.
 #[cfg(any(windows, test))]
 pub(crate) fn check_device_rect(dest: (i32, i32, i32, i32)) -> Result<(i32, i32, i32, i32)> {
-    if dest.2 > 0 && dest.3 > 0 {
-        Ok(dest)
-    } else {
-        Err(PrintError::Invalid(
-            "the print size is smaller than one printer dot".into(),
-        ))
+    let (x, y, w, h) = dest;
+    let limit = crate::DEVICE_RECT_LIMIT;
+    if [x, y, w, h].into_iter().any(|v| v <= -limit || v >= limit) {
+        return Err(PrintError::Invalid("the print size is out of range".into()));
     }
+    if w <= 0 || h <= 0 {
+        return Err(PrintError::Invalid(
+            "the print size is smaller than one printer dot".into(),
+        ));
+    }
+    Ok(dest)
 }
 
-/// An EMF the system will parse: it starts with a header record whose signature is right and
-/// whose stated file size is the length given.
+/// Whether a drawing at `dest` (device pixels from the printable area's corner) touches the
+/// printable area. GDI copies no rows of a picture that lies wholly outside it, which looks like a
+/// failure.
+#[cfg(any(windows, test))]
+pub(crate) fn touches_page(page: &Page, dest: (i32, i32, i32, i32)) -> bool {
+    let (_, _, width, height) = crate::device_rect(page, page.printable);
+    let (x, y, w, h) = dest;
+    x < width && y < height && x.saturating_add(w) > 0 && y.saturating_add(h) > 0
+}
+
+/// The bytes of a page that holds `used` once `more` are drawn on it, refused past
+/// [`MAX_PAGE_BYTES`].
+#[cfg(any(windows, test))]
+pub(crate) fn page_bytes(used: usize, more: usize) -> Result<usize> {
+    used.checked_add(more)
+        .filter(|&total| total <= MAX_PAGE_BYTES)
+        .ok_or_else(|| {
+            PrintError::Invalid(
+                "the page holds more than a print job can take; draw it at a lower resolution"
+                    .into(),
+            )
+        })
+}
+
+/// An EMF the system will play whole: a header record with the right signature and the length
+/// given, then records that fill the file and end with `EMR_EOF`. A file whose picture is only in
+/// EMF+ records is refused, because GDI would play it as a blank page.
 pub(crate) fn check_emf(emf: &[u8]) -> Result<()> {
+    let invalid = || PrintError::Invalid("the page picture is not a valid metafile".into());
     let word = |at: usize| {
-        emf.get(at..at + 4)
+        emf.get(at..at.checked_add(4)?)
             .and_then(|b| <[u8; 4]>::try_from(b).ok())
             .map(u32::from_le_bytes)
     };
-    let ok = emf.len() >= EMF_HEADER_MIN
-        && emf.len() <= MAX_METAFILE_BYTES
+    let header = emf.len() <= MAX_PAGE_BYTES
         && word(0) == Some(EMR_HEADER)
-        && word(4)
-            .is_some_and(|size| size as usize >= EMF_HEADER_MIN && size as usize <= emf.len())
+        && word(4).is_some_and(|size| size as usize >= EMF_HEADER_MIN)
         && word(40) == Some(EMF_SIGNATURE)
         && word(48).map(|n| n as usize) == Some(emf.len());
-    if ok {
-        Ok(())
-    } else {
-        Err(PrintError::Invalid(
-            "the page picture is not a valid metafile".into(),
-        ))
+    if !header {
+        return Err(invalid());
+    }
+    let mut at = 0usize;
+    let mut plus_seen = false;
+    loop {
+        let (Some(kind), Some(size)) = (word(at), word(at + 4)) else {
+            return Err(invalid());
+        };
+        let next = at.checked_add(size as usize).filter(|&n| n <= emf.len());
+        let Some(next) = next.filter(|_| size >= 8 && size.is_multiple_of(4)) else {
+            return Err(invalid());
+        };
+        match kind {
+            EMR_EOF if next == emf.len() && size >= EMR_EOF_MIN => return Ok(()),
+            EMR_EOF => return Err(invalid()),
+            // Type, size and data size, then the identifier and the first EMF+ record's type and
+            // flags.
+            EMR_COMMENT if !plus_seen && size >= 20 && word(at + 12) == Some(EMF_PLUS_COMMENT) => {
+                plus_seen = true;
+                if word(at + 16).is_some_and(|first| {
+                    first & 0xFFFF == EMF_PLUS_HEADER && first & EMF_PLUS_DUAL == 0
+                }) {
+                    return Err(PrintError::Invalid(
+                        "the page picture holds only EMF+ records, which a printer job cannot play"
+                            .into(),
+                    ));
+                }
+            }
+            _ => {}
+        }
+        at = next;
     }
 }
 
@@ -409,6 +497,99 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_metafile_whose_records_do_not_fill_it_is_refused() {
+        let good = emf_with_a_rectangle();
+        // The header alone, the rectangle's record made longer than the file, shorter than a
+        // record can be, and not a multiple of four, and a record after the end.
+        let mut header_only = good[..88].to_vec();
+        header_only[48..52].copy_from_slice(&88u32.to_le_bytes());
+        let with_size = |size: u32| {
+            let mut emf = good.clone();
+            emf[92..96].copy_from_slice(&size.to_le_bytes());
+            emf
+        };
+        let mut early_end = good.clone();
+        early_end[88..92].copy_from_slice(&EMR_EOF.to_le_bytes());
+        // An end record without its own fields.
+        let mut short_end = good[..120].to_vec();
+        short_end[116..120].copy_from_slice(&8u32.to_le_bytes());
+        short_end[48..52].copy_from_slice(&120u32.to_le_bytes());
+        for bad in [
+            header_only,
+            short_end,
+            with_size(1000),
+            with_size(u32::MAX),
+            with_size(0),
+            with_size(22),
+            early_end,
+        ] {
+            assert!(matches!(check_emf(&bad), Err(PrintError::Invalid(_))));
+        }
+    }
+
+    #[test]
+    fn a_metafile_with_only_emf_plus_records_is_refused() {
+        let with_plus = |flags: u32| {
+            let good = emf_with_a_rectangle();
+            let mut emf = good[..88].to_vec();
+            for v in [
+                EMR_COMMENT,
+                20,
+                8,
+                EMF_PLUS_COMMENT,
+                EMF_PLUS_HEADER | flags,
+            ] {
+                emf.extend_from_slice(&v.to_le_bytes());
+            }
+            emf.extend_from_slice(&good[88..]);
+            let len = emf.len() as u32;
+            emf[48..52].copy_from_slice(&len.to_le_bytes());
+            emf
+        };
+        assert!(check_emf(&with_plus(0)).is_err());
+        assert_eq!(check_emf(&with_plus(EMF_PLUS_DUAL)), Ok(()));
+    }
+
+    #[test]
+    fn a_rect_past_what_device_pixels_hold_is_refused() {
+        assert_eq!(check_rect((-MAX_POINTS, 0.0, MAX_POINTS, 1.0)), Ok(()));
+        for v in [MAX_POINTS + 1.0, f64::MAX] {
+            for bad in [
+                (v, 0.0, 1.0, 1.0),
+                (0.0, -v, 1.0, 1.0),
+                (0.0, 0.0, v, 1.0),
+                (0.0, 0.0, 1.0, v),
+            ] {
+                assert!(check_rect(bad).is_err(), "{bad:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_page_takes_a_bounded_number_of_bytes_over_all_its_drawings() {
+        let bands = page_bytes(MAX_PAGE_BYTES - 10, 10).unwrap();
+        assert_eq!(bands, MAX_PAGE_BYTES);
+        assert!(page_bytes(bands, 1).is_err());
+        assert!(page_bytes(1, usize::MAX).is_err());
+    }
+
+    #[test]
+    fn a_drawing_outside_the_printable_area_is_told_from_one_that_touches_it() {
+        // The printable area is 72 by 144 device pixels, inside margins.
+        let page = crate::Page {
+            paper: (100.0, 180.0),
+            printable: (14.0, 18.0, 72.0, 144.0),
+            dpi: (72, 72),
+        };
+        for inside in [(0, 0, 1, 1), (-9, -9, 10, 10), (71, 143, 5, 5)] {
+            assert!(touches_page(&page, inside), "{inside:?}");
+        }
+        for outside in [(-9, 0, 9, 5), (0, -9, 5, 9), (72, 0, 5, 5), (0, 144, 5, 5)] {
+            assert!(!touches_page(&page, outside), "{outside:?}");
+        }
+    }
+
+    #[test]
     fn images_and_rects_are_checked_before_any_system_call() {
         let data = [0u8; 12];
         let ok = RgbImage {
@@ -450,8 +631,25 @@ pub(crate) mod tests {
         assert_eq!(check_device_rect(dot), Ok(dot));
     }
 
-    /// Settings with `dmFields`, `dmCopies` and `dmCollate` set; 220 bytes, no private part.
-    fn settings(fields: u32, copies: i16, collate: i16) -> DevMode {
+    #[test]
+    fn a_rect_at_the_device_coordinate_limit_is_refused() {
+        let page = Page {
+            paper: (612.0, 792.0),
+            printable: (0.0, 0.0, 612.0, 792.0),
+            dpi: (9600, 9600),
+        };
+        let rect = (0.0, 0.0, 1_000_000.0, 1.0);
+        assert_eq!(check_rect(rect), Ok(()));
+        let dest = crate::device_rect(&page, rect);
+        assert_eq!(dest.2, crate::DEVICE_RECT_LIMIT);
+        assert!(matches!(
+            check_device_rect(dest),
+            Err(PrintError::Invalid(_))
+        ));
+    }
+
+    /// Settings with `dmFields`, `dmCopies` and `dmCollate` set, 220 bytes with no private part.
+    pub(crate) fn settings(fields: u32, copies: i16, collate: i16) -> DevMode {
         let mut b = vec![0u8; 220];
         b[68..70].copy_from_slice(&220u16.to_le_bytes());
         b[72..76].copy_from_slice(&fields.to_le_bytes());
@@ -508,5 +706,14 @@ pub(crate) mod tests {
             Document::start(&job),
             Err(PrintError::Unsupported)
         ));
+        assert!(matches!(
+            Document::start_checked(&job, |_, _| panic!("check called without Windows")),
+            Err(PrintError::Unsupported)
+        ));
+        assert_eq!(crate::papers("x"), Err(PrintError::Unsupported));
+        assert_eq!(
+            crate::merged_settings("x", &settings(0, 1, 0)),
+            Err(PrintError::Unsupported)
+        );
     }
 }
