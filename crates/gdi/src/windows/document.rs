@@ -10,9 +10,9 @@ use windows_sys::Win32::Graphics::Gdi::{
     ResetDCW, SRCCOPY, SetBrushOrgEx, SetEnhMetaFileBits, SetStretchBltMode, StretchDIBits,
 };
 use windows_sys::Win32::Storage::Xps::{AbortDoc, DOCINFOW, EndDoc, EndPage, StartDocW, StartPage};
-use windows_sys::Win32::UI::ColorSystem::{ICM_DONE_OUTSIDEDC, ICM_MODE, ICM_OFF, SetICMMode};
+use windows_sys::Win32::UI::ColorSystem::{ICM_MODE, SetICMMode};
 
-use super::{Dc, aligned_copy, dib, dib_size, last_error, properties, wide};
+use super::{Dc, aligned_copy, dib, dib_size, icm_mode, last_error, properties, wide};
 use crate::document::{check_device_rect, job_failure, page_bytes, page_settings, touches_page};
 use crate::{ColorPolicy, DevMode, DocumentJob, JobOutcome, Page, PrintError, Result, RgbImage};
 
@@ -51,6 +51,8 @@ pub struct Doc {
     /// The bytes drawn on the page that is open.
     page_bytes: usize,
     state: State,
+    color_policy: ColorPolicy,
+    /// From the policy and the settings in force; set again when a page brings its own.
     color_mode: ICM_MODE,
     manual_copies: bool,
     printer: String,
@@ -77,10 +79,7 @@ impl Doc {
             lpszDatatype: null(),
             fwType: 0,
         };
-        let color_mode = match job.color_policy {
-            ColorPolicy::DriverManaged => ICM_OFF,
-            ColorPolicy::ApplicationManaged | ColorPolicy::Unmanaged => ICM_DONE_OUTSIDEDC,
-        };
+        let color_mode = icm_mode(job.color_policy, &settings);
         check(&settings, &page)?;
         // SAFETY: `info` and the strings it points to are alive for the call; StartDoc copies them.
         let job_id = unsafe { StartDocW(dc.0, &info) };
@@ -94,6 +93,7 @@ impl Doc {
             page,
             page_bytes: 0,
             state: State::Between,
+            color_policy: job.color_policy,
             color_mode,
             manual_copies: job.manual_copies,
             printer: job.printer.to_owned(),
@@ -178,7 +178,8 @@ impl Doc {
         Ok(self.page)
     }
 
-    /// Applies driver-validated settings and reads the updated page geometry.
+    /// Applies driver-validated settings: reads the updated page geometry and follows their ICM
+    /// method.
     fn reset(&mut self, settings: &DevMode) -> Result<()> {
         let buf = aligned_copy(settings);
         // SAFETY: a valid printer DC between pages; `buf` is aligned settings from this printer's
@@ -188,6 +189,7 @@ impl Doc {
             return Err(last_error("changing the page setup"));
         }
         self.page = self.dc.page()?;
+        self.color_mode = icm_mode(self.color_policy, settings);
         Ok(())
     }
 
@@ -328,10 +330,15 @@ mod tests {
 
     use super::{Calls, Doc, State};
     use crate::windows::Dc;
-    use crate::{ColorPolicy, Document, DocumentJob, JobOutcome, Page, PrintError, RgbImage};
+    use crate::{
+        ColorPolicy, DevMode, Document, DocumentJob, JobOutcome, Page, PrintError, RgbImage,
+    };
     use windows_sys::Win32::Graphics::Gdi::{
         CreateBitmap, CreateCompatibleDC, DeleteObject, GetPixel, HDC, PatBlt, SelectObject,
         WHITENESS,
+    };
+    use windows_sys::Win32::UI::ColorSystem::{
+        ICM_DONE_OUTSIDEDC, ICM_OFF, ICM_ON, ICM_QUERY, SetICMMode,
     };
 
     thread_local! {
@@ -371,6 +378,7 @@ mod tests {
             },
             page_bytes: 0,
             state,
+            color_policy: ColorPolicy::Unmanaged,
             color_mode: 0,
             manual_copies: false,
             printer: String::new(),
@@ -705,6 +713,60 @@ mod tests {
             "the landscape page is wider than tall: {boxes:?}"
         );
         if std::env::var("WINPRINT_TEST_OUT").is_err() {
+            let _ = std::fs::remove_file(&out);
+        }
+    }
+
+    /// The device context's own ICM mode on each page follows the settings in force, also after a
+    /// page brings settings with another ICM method. That driver drops the method when it validates
+    /// settings, so they go to `reset` directly. The job is cancelled: nothing is written.
+    #[test]
+    #[ignore = "needs the Microsoft Print to PDF printer; run by hand"]
+    fn each_page_follows_its_settings_icm_method() {
+        let printer = "Microsoft Print to PDF";
+        let defaults = crate::default_settings(printer).unwrap();
+        let with_method = |method: u32| {
+            let mut b = defaults.as_bytes().to_vec();
+            let fields = u32::from_le_bytes(b[72..76].try_into().unwrap()) | 0x0080_0000;
+            b[72..76].copy_from_slice(&fields.to_le_bytes());
+            b[188..192].copy_from_slice(&method.to_le_bytes());
+            DevMode::from_bytes(b).unwrap()
+        };
+        // DMICMMETHOD_NONE = 1, DMICMMETHOD_SYSTEM = 2.
+        let (none, system) = (with_method(1), with_method(2));
+        for (policy, expected) in [
+            (
+                ColorPolicy::DriverManaged,
+                [ICM_OFF, ICM_ON, ICM_ON, ICM_OFF],
+            ),
+            (ColorPolicy::ApplicationManaged, [ICM_DONE_OUTSIDEDC; 4]),
+        ] {
+            // A file per job: the spooler may still hold the one of a job just cancelled.
+            let name = format!("pc-winprint-icm-{}-{policy:?}.pdf", std::process::id());
+            let out = std::env::temp_dir().join(name);
+            let _ = std::fs::remove_file(&out);
+            let out_s = out.to_string_lossy().into_owned();
+            let job = DocumentJob {
+                printer,
+                settings: Some(&none),
+                title: "winprint ICM test",
+                output_file: Some(&out_s),
+                color_policy: policy,
+                manual_copies: true,
+            };
+            let mut doc = Doc::start_checked(&job, |_, _| Ok(())).unwrap();
+            let pages = [None, Some(&system), None, Some(&none)];
+            for (at, (settings, expected)) in pages.into_iter().zip(expected).enumerate() {
+                if let Some(settings) = settings {
+                    doc.reset(settings).unwrap();
+                }
+                doc.begin_page(None).unwrap();
+                // SAFETY: ICM_QUERY only reads the mode of the live printer DC.
+                let mode = unsafe { SetICMMode(doc.dc.0, ICM_QUERY) };
+                assert_eq!(mode, expected, "{policy:?}, page {}", at + 1);
+                doc.end_page().unwrap();
+            }
+            doc.cancel().unwrap();
             let _ = std::fs::remove_file(&out);
         }
     }

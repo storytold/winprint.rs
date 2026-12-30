@@ -22,7 +22,9 @@ use windows_sys::Win32::Storage::Xps::{
     AbortDoc, DC_PAPERS, DC_PAPERSIZE, DOCINFOW, DeviceCapabilitiesW, EndDoc, EndPage,
     PRINTER_DEVICE_CAPABILITIES, StartDocW, StartPage,
 };
-use windows_sys::Win32::UI::ColorSystem::{ICM_DONE_OUTSIDEDC, ICM_OFF, SetICMMode};
+use windows_sys::Win32::UI::ColorSystem::{
+    ICM_DONE_OUTSIDEDC, ICM_MODE, ICM_OFF, ICM_ON, SetICMMode,
+};
 
 use crate::document::{check_device_rect, touches_page};
 use crate::{
@@ -262,6 +264,21 @@ pub fn user_settings(printer: &str) -> Result<DevMode> {
         None => properties(printer, None, None, false)?,
     }
     .ok_or_else(|| PrintError::System("the printer driver gave no settings".into()))
+}
+
+/// The GDI color mode for pages drawn under `policy` with the driver-validated `settings`.
+fn icm_mode(policy: ColorPolicy, settings: &DevMode) -> ICM_MODE {
+    match policy {
+        // Follow the validated settings: with dmICMMethod System, Driver or Device they ask for
+        // the sRGB image to be color matched (System: GDI converts it through the printer's
+        // associated profile), and ICM_OFF would send its values unconverted. Settings asking
+        // for no matching keep ICM_OFF.
+        ColorPolicy::DriverManaged if settings.wants_icm() => ICM_ON,
+        ColorPolicy::DriverManaged => ICM_OFF,
+        // ICM_OFF enables old-style halftone correction. Pixels converted by the caller
+        // need both DC conversion and that correction off (Microsoft SetICMMode contract).
+        ColorPolicy::ApplicationManaged | ColorPolicy::Unmanaged => ICM_DONE_OUTSIDEDC,
+    }
 }
 
 /// A printer device context, deleted on drop.
@@ -564,7 +581,7 @@ pub fn print(job: &Job<'_>, pages: &[crate::PagePicture<'_, '_>]) -> Result<Prin
     {
         return Err(PrintError::Invalid("image too large".into()));
     }
-    let dc = Dc::create(job.printer, job.settings, true)?;
+    let (dc, settings) = Dc::create_with_settings(job.printer, job.settings, true)?;
     let page = dc.page()?;
     for (_, rect) in pages {
         check_device_rect(crate::device_rect(&page, *rect))?;
@@ -579,12 +596,7 @@ pub fn print(job: &Job<'_>, pages: &[crate::PagePicture<'_, '_>]) -> Result<Prin
         lpszDatatype: null(),
         fwType: 0,
     };
-    let color_mode = match job.color_policy {
-        ColorPolicy::DriverManaged => ICM_OFF,
-        // ICM_OFF enables old-style halftone correction. Pixels converted by the caller
-        // need both DC conversion and that correction off (Microsoft SetICMMode contract).
-        ColorPolicy::ApplicationManaged | ColorPolicy::Unmanaged => ICM_DONE_OUTSIDEDC,
-    };
+    let color_mode = icm_mode(job.color_policy, &settings);
     let set_color_mode = || {
         // SAFETY: a valid printer DC and a documented SetICMMode value.
         if unsafe { SetICMMode(dc.0, color_mode) } == 0 {
@@ -694,6 +706,26 @@ pub fn print(job: &Job<'_>, pages: &[crate::PagePicture<'_, '_>]) -> Result<Prin
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    /// Only driver-managed pages follow the settings' ICM method.
+    #[test]
+    fn the_color_mode_follows_the_policy_and_the_settings() {
+        let settings = |method: u32| {
+            let mut b = vec![0u8; 220];
+            b[68..70].copy_from_slice(&220u16.to_le_bytes());
+            b[72..76].copy_from_slice(&0x0080_0000u32.to_le_bytes());
+            b[188..192].copy_from_slice(&method.to_le_bytes());
+            DevMode::from_bytes(b).unwrap()
+        };
+        // DMICMMETHOD_NONE = 1, DMICMMETHOD_SYSTEM = 2.
+        let (none, system) = (settings(1), settings(2));
+        assert_eq!(icm_mode(ColorPolicy::DriverManaged, &system), ICM_ON);
+        assert_eq!(icm_mode(ColorPolicy::DriverManaged, &none), ICM_OFF);
+        for policy in [ColorPolicy::ApplicationManaged, ColorPolicy::Unmanaged] {
+            assert_eq!(icm_mode(policy, &system), ICM_DONE_OUTSIDEDC);
+            assert_eq!(icm_mode(policy, &none), ICM_DONE_OUTSIDEDC);
+        }
+    }
 
     #[test]
     fn dib_is_bottom_up_bgr_with_padded_rows() {
